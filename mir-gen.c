@@ -188,6 +188,61 @@ static void gen_profile_mark (const char *pass, double t0) {
   fflush (stderr);
 }
 
+/* Always-on cheap accounting for classyc -v / b2obj: total gen time and
+   the slowest functions (the inliner/RA canary).  Process-global; one
+   MIR_gen_init per ClassyC/b2obj run. */
+#define MIR_GEN_SLOW_N 8
+static struct {
+  char name[80];
+  double ms;
+  unsigned long insns;
+} mir_gen_slow[MIR_GEN_SLOW_N];
+static int mir_gen_slow_n;
+static double mir_gen_total_ms;
+static unsigned long mir_gen_nfuncs;
+
+static void mir_gen_note (const char *name, double ms, unsigned long insns) {
+  int i, j;
+
+  mir_gen_total_ms += ms;
+  mir_gen_nfuncs++;
+  if (ms >= 50.0) {
+    fprintf (stderr, "  [mir-gen] %s: %.0f ms, %lu insns\n", name != NULL ? name : "?", ms, insns);
+    fflush (stderr);
+  }
+  if (mir_gen_slow_n < MIR_GEN_SLOW_N) {
+    i = mir_gen_slow_n++;
+  } else {
+    i = 0;
+    for (j = 1; j < MIR_GEN_SLOW_N; j++)
+      if (mir_gen_slow[j].ms < mir_gen_slow[i].ms) i = j;
+    if (ms <= mir_gen_slow[i].ms) return;
+  }
+  strncpy (mir_gen_slow[i].name, name != NULL ? name : "?", sizeof (mir_gen_slow[i].name) - 1);
+  mir_gen_slow[i].name[sizeof (mir_gen_slow[i].name) - 1] = '\0';
+  mir_gen_slow[i].ms = ms;
+  mir_gen_slow[i].insns = insns;
+}
+
+void MIR_gen_dump_timing (FILE *f) {
+  int order[MIR_GEN_SLOW_N], i, j, n;
+
+  if (f == NULL) return;
+  fprintf (f, "  MIR gen funcs=%lu total=%.0f msec\n", mir_gen_nfuncs, mir_gen_total_ms);
+  n = mir_gen_slow_n;
+  for (i = 0; i < n; i++) order[i] = i;
+  for (i = 0; i < n; i++)
+    for (j = i + 1; j < n; j++)
+      if (mir_gen_slow[order[j]].ms > mir_gen_slow[order[i]].ms) {
+        int t = order[i];
+        order[i] = order[j];
+        order[j] = t;
+      }
+  for (i = 0; i < n; i++)
+    fprintf (f, "    MIR gen %-40s %8.1f ms  %lu insns\n", mir_gen_slow[order[i]].name,
+             mir_gen_slow[order[i]].ms, mir_gen_slow[order[i]].insns);
+}
+
 static void gen_profile_ir_size (gen_ctx_t gen_ctx, const char *pass);
 
 typedef struct func_cfg *func_cfg_t;
@@ -10144,8 +10199,10 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
   void *machine_code = NULL;
   void *call_addr;
   size_t code_len = 0;
+  double gen_t0 = real_usec_time ();
+  size_t ninsns0 = 0;
 #if !MIR_NO_GEN_DEBUG
-  double start_time = real_usec_time ();
+  double start_time = gen_t0;
 #endif
   uint32_t bbs_num;
 
@@ -10164,6 +10221,7 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
     });
     return func_item->addr;
   }
+  ninsns0 = DLIST_LENGTH (MIR_insn_t, func_item->u.func->insns);
   DEBUG (0, {
     fprintf (debug_file, "Code generation of function %s:\n", MIR_item_name (ctx, func_item));
   });
@@ -10495,6 +10553,8 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
              (unsigned long long) machine_code, (unsigned long) code_len,
              (real_usec_time () - start_time) / 1000.0);
   });
+  mir_gen_note (MIR_item_name (ctx, func_item), (real_usec_time () - gen_t0) / 1000.0,
+                (unsigned long) ninsns0);
   _MIR_restore_func_insns (ctx, func_item);
 
   /* FIXME ??? We should use atomic here but c2mir does not implement them yet.  */
@@ -10670,6 +10730,11 @@ static void create_bb_stubs (gen_ctx_t gen_ctx) {
 void MIR_gen_init (MIR_context_t ctx) {
   MIR_alloc_t alloc = MIR_get_alloc (ctx);
   gen_ctx_t gen_ctx, *gen_ctx_ptr = gen_ctx_loc (ctx);
+
+  mir_gen_slow_n = 0;
+  mir_gen_total_ms = 0;
+  mir_gen_nfuncs = 0;
+  memset (mir_gen_slow, 0, sizeof mir_gen_slow);
 
   *gen_ctx_ptr = gen_ctx = MIR_malloc (alloc, sizeof (struct gen_ctx));
   if (gen_ctx == NULL) util_error (gen_ctx, "no memory");

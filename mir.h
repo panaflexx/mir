@@ -765,6 +765,22 @@ extern void MIR_load_external (MIR_context_t ctx, const char *name, void *addr);
 /* Skip MIR call-site inlining during MIR_link (preserves CALL/RET for step-over). */
 extern void MIR_set_no_inlines (int on);
 
+/* Inline budget matching compiler -On.  0 = no expansion; higher = more.
+   -1 (default) uses the same caps as level 2.  MIR_CALL auto-inline is
+   intentionally tiny: expanding medium callees with 5x growth makes
+   MIR_gen superlinear (RA at -O1, SSA/phi at -O2) on amalgamations. */
+extern void MIR_set_inline_level (int level);
+extern int MIR_get_inline_level (void);
+
+typedef struct MIR_link_stats {
+  double simplify_ms, inline_ms, interface_ms;
+  unsigned long n_inlined, n_insns_before, n_insns_after;
+  unsigned long skipped_callee, skipped_growth, skipped_cap, skipped_level;
+  unsigned long max_func_insns;
+  char max_func_name[128];
+} MIR_link_stats_t;
+extern const MIR_link_stats_t *MIR_get_link_stats (void);
+
 extern void MIR_link (MIR_context_t ctx, void (*set_interface) (MIR_context_t ctx, MIR_item_t item),
                       void *(*import_resolver) (const char *) );
 

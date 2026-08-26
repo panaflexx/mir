@@ -4,6 +4,8 @@
 
 #include "mir.h"
 #include "mir-code-alloc.h"
+#include "real-time.h"
+#include <string.h>
 
 DEF_VARR (MIR_insn_t);
 DEF_VARR (MIR_reg_t);
@@ -2414,11 +2416,58 @@ void MIR_dbinfo_free_module (MIR_context_t ctx, MIR_module_t module) {
 static void simplify_module_init (MIR_context_t ctx);
 static int simplify_func (MIR_context_t ctx, MIR_item_t func_item, int mem_float_p);
 static void process_inlines (MIR_context_t ctx, MIR_item_t func_item);
+static void simplify_reset_inline_stats (MIR_context_t ctx);
+static void simplify_harvest_inline_stats (MIR_context_t ctx);
 
 /* When non-zero, MIR_link skips process_inlines so callees stay real CALL/RET pairs.
    Required for cooperative step-over debugging (ClassyC jitrunner). */
 int MIR_no_inlines = 0;
 void MIR_set_no_inlines (int on) { MIR_no_inlines = on ? 1 : 0; }
+
+static int mir_inline_level = -1;
+static MIR_link_stats_t mir_link_stats;
+
+void MIR_set_inline_level (int level) { mir_inline_level = level; }
+int MIR_get_inline_level (void) { return mir_inline_level; }
+const MIR_link_stats_t *MIR_get_link_stats (void) { return &mir_link_stats; }
+
+/* Caps by -On.  Old defaults (CALL auto-inline ≤500 insns, 5× caller growth,
+   no hard cap) made oggenc -O1 -eg sit in process_inlines + RA for tens of
+   minutes.  Level 1 is sized so eager gen of a ~400-func amalgamation stays
+   well under a 3-minute wall; 2/3 raise the lever without removing the cap. */
+static void mir_inline_limits (int level, size_t *max_inline, size_t *max_call, size_t *growth_pct,
+                               size_t *max_func) {
+  if (level < 0) level = 2;
+  switch (level) {
+  case 0:
+    *max_inline = 0;
+    *max_call = 0;
+    *growth_pct = 100;
+    *max_func = 0;
+    break;
+  case 1:
+    /* Expand only explicit MIR_INLINE (midopt/gen stamps).  Auto-inlining
+       MIR_CALL into oggenc's main (936 insns, many small callees) never
+       finished process_inlines.  MIR_CALL inlining starts at -O2. */
+    *max_inline = 32;
+    *max_call = 0;
+    *growth_pct = 150;
+    *max_func = 1500;
+    break;
+  case 2:
+    *max_inline = 80;
+    *max_call = 16;
+    *growth_pct = 180;
+    *max_func = 3000;
+    break;
+  default:
+    *max_inline = 200;
+    *max_call = 64;
+    *growth_pct = 300;
+    *max_func = 8000;
+    break;
+  }
+}
 
 void MIR_link (MIR_context_t ctx, void (*set_interface) (MIR_context_t ctx, MIR_item_t item),
                void *import_resolver (const char *)) {
@@ -2437,7 +2486,12 @@ void MIR_link (MIR_context_t ctx, void (*set_interface) (MIR_context_t ctx, MIR_
     long double ld;
     void *a;
   } v;
+  double t0;
 
+  memset (&mir_link_stats, 0, sizeof mir_link_stats);
+  simplify_reset_inline_stats (ctx);
+
+  t0 = real_usec_time ();
   for (size_t i = 0; i < VARR_LENGTH (MIR_module_t, modules_to_link); i++) {
     m = VARR_GET (MIR_module_t, modules_to_link, i);
     simplify_module_init (ctx);
@@ -2471,6 +2525,10 @@ void MIR_link (MIR_context_t ctx, void (*set_interface) (MIR_context_t ctx, MIR_
         item->ref_def = tab_item;
       }
   }
+  mir_link_stats.simplify_ms = (real_usec_time () - t0) / 1000.0;
+  fprintf (stderr, "  [MIR] simplify %.0f msec\n", mir_link_stats.simplify_ms);
+  fflush (stderr);
+  t0 = real_usec_time ();
   for (size_t i = 0; i < VARR_LENGTH (MIR_module_t, modules_to_link); i++) {
     m = VARR_GET (MIR_module_t, modules_to_link, i);
     for (item = DLIST_HEAD (MIR_item_t, m->items); item != NULL;
@@ -2512,6 +2570,19 @@ void MIR_link (MIR_context_t ctx, void (*set_interface) (MIR_context_t ctx, MIR_
               _MIR_type_size (ctx, expr_item->u.func->res_types[0]));
     }
   }
+  mir_link_stats.inline_ms = (real_usec_time () - t0) / 1000.0;
+  simplify_harvest_inline_stats (ctx);
+  fprintf (stderr,
+           "  [MIR] inlines %.0f msec (calls=%lu, insns %lu -> %lu, skip callee=%lu growth=%lu "
+           "cap=%lu level=%lu)\n",
+           mir_link_stats.inline_ms, mir_link_stats.n_inlined, mir_link_stats.n_insns_before,
+           mir_link_stats.n_insns_after, mir_link_stats.skipped_callee, mir_link_stats.skipped_growth,
+           mir_link_stats.skipped_cap, mir_link_stats.skipped_level);
+  if (mir_link_stats.max_func_name[0] != '\0')
+    fprintf (stderr, "  [MIR] largest after inline: %s (%lu insns)\n", mir_link_stats.max_func_name,
+             mir_link_stats.max_func_insns);
+  fflush (stderr);
+  t0 = real_usec_time ();
   if (set_interface != NULL) {
     while (VARR_LENGTH (MIR_module_t, modules_to_link) != 0) {
       m = VARR_POP (MIR_module_t, modules_to_link);
@@ -2524,6 +2595,9 @@ void MIR_link (MIR_context_t ctx, void (*set_interface) (MIR_context_t ctx, MIR_
     }
     set_interface (ctx, NULL); /* finish interface setting */
   }
+  mir_link_stats.interface_ms = (real_usec_time () - t0) / 1000.0;
+  fprintf (stderr, "  [MIR] gen/interface %.0f msec\n", mir_link_stats.interface_ms);
+  fflush (stderr);
 }
 
 static const char *insn_name (MIR_insn_code_t code) {
@@ -3794,6 +3868,18 @@ struct simplify_ctx {
 #define inline_insns_before ctx->simplify_ctx->inline_insns_before
 #define inline_insns_after ctx->simplify_ctx->inline_insns_after
 
+static void simplify_reset_inline_stats (MIR_context_t ctx) {
+  if (ctx->simplify_ctx == NULL) return;
+  inlined_calls = inline_insns_before = inline_insns_after = 0;
+}
+
+static void simplify_harvest_inline_stats (MIR_context_t ctx) {
+  if (ctx->simplify_ctx == NULL) return;
+  mir_link_stats.n_inlined = (unsigned long) inlined_calls;
+  mir_link_stats.n_insns_before = (unsigned long) inline_insns_before;
+  mir_link_stats.n_insns_after = (unsigned long) inline_insns_after;
+}
+
 static htab_hash_t val_hash (val_t v, void *arg) {
   MIR_context_t ctx = arg;
   htab_hash_t h;
@@ -3911,7 +3997,8 @@ static void simplify_op (MIR_context_t ctx, MIR_item_t func_item, MIR_insn_t ins
   case MIR_OP_STR:
     mir_assert (!out_p);
     if (op->mode == MIR_OP_REF) {
-      for (MIR_item_t item = op->u.ref; item != NULL; item = item->ref_def)
+      int hops = 0;
+      for (MIR_item_t item = op->u.ref; item != NULL && hops++ < 64; item = item->ref_def)
         if (item->item_type != MIR_export_item && item->item_type != MIR_forward_item) {
           op->u.ref = item;
           break;
@@ -4495,6 +4582,38 @@ static void set_inline_reg_map (MIR_context_t ctx, MIR_reg_t old_reg, MIR_reg_t 
 #define MIR_MAX_CALLER_SIZE_FOR_ANY_GROWTH_INLINE MIR_MAX_INSNS_FOR_INLINE
 #endif
 
+/* Turn a skipped MIR_INLINE into a real CALL so later gen never assumes expansion. */
+static void skip_inline_call (MIR_context_t ctx, MIR_item_t func_item, MIR_insn_t func_insn) {
+  if (func_insn->code == MIR_INLINE) func_insn->code = MIR_CALL;
+  simplify_op (ctx, func_item, func_insn, 1, FALSE, func_insn->code, FALSE, TRUE);
+}
+
+static int inline_expand_ok_p (MIR_insn_code_t code, size_t called_n, size_t func_n, size_t orig_n,
+                               int *why) {
+  size_t max_inline, max_call, growth_pct, max_func, max_callee;
+
+  mir_inline_limits (mir_inline_level, &max_inline, &max_call, &growth_pct, &max_func);
+  max_callee = (code == MIR_CALL) ? max_call : max_inline;
+  if (max_callee == 0) {
+    *why = 3; /* level */
+    return FALSE;
+  }
+  if (called_n > max_callee) {
+    *why = 0; /* callee */
+    return FALSE;
+  }
+  if (max_func != 0 && func_n + called_n > max_func) {
+    *why = 2; /* cap */
+    return FALSE;
+  }
+  if (func_n > growth_pct * orig_n / 100 && func_n > MIR_MAX_CALLER_SIZE_FOR_ANY_GROWTH_INLINE) {
+    *why = 1; /* growth */
+    return FALSE;
+  }
+  *why = -1;
+  return TRUE;
+}
+
 /* Simple alloca analysis.  Return top alloca insn with const size.
    If there are other allocas return true through
    non_top_alloca_p. Should we consider bstart/bend too?  */
@@ -4678,29 +4797,42 @@ static void process_inlines (MIR_context_t ctx, MIR_item_t func_item) {
     if (!MIR_call_code_p (func_insn->code)) continue;
     call = func_insn;
     if (call->ops[1].mode != MIR_OP_REF) {
-      simplify_op (ctx, func_item, func_insn, 1, FALSE, func_insn->code, FALSE, TRUE);
+      skip_inline_call (ctx, func_item, func_insn);
       continue;
     }
     called_func_item = call->ops[1].u.ref;
-    while (called_func_item != NULL
-           && (called_func_item->item_type == MIR_import_item
-               || called_func_item->item_type == MIR_export_item
-               || called_func_item->item_type == MIR_forward_item))
-      called_func_item = called_func_item->ref_def;
+    {
+      int hops = 0;
+      while (called_func_item != NULL && hops++ < 64
+             && (called_func_item->item_type == MIR_import_item
+                 || called_func_item->item_type == MIR_export_item
+                 || called_func_item->item_type == MIR_forward_item))
+        called_func_item = called_func_item->ref_def;
+      if (hops >= 64) called_func_item = NULL; /* cycle */
+    }
     if (called_func_item == NULL || called_func_item->item_type != MIR_func_item
         || func_item == called_func_item) { /* Simplify function operand in the inline insn */
-      simplify_op (ctx, func_item, func_insn, 1, FALSE, func_insn->code, FALSE, TRUE);
+      skip_inline_call (ctx, func_item, func_insn);
       continue;
     }
     called_func = called_func_item->u.func;
     called_func_insns_num = DLIST_LENGTH (MIR_insn_t, called_func->insns);
-    if (called_func->first_lref != NULL || called_func->vararg_p || called_func->jret_p
-        || called_func_insns_num > (func_insn->code != MIR_CALL ? MIR_MAX_INSNS_FOR_INLINE
-                                                                : MIR_MAX_INSNS_FOR_CALL_INLINE)
-        || (func_insns_num > MIR_MAX_FUNC_INLINE_GROWTH * original_func_insns_num / 100
-            && func_insns_num > MIR_MAX_CALLER_SIZE_FOR_ANY_GROWTH_INLINE)) {
-      simplify_op (ctx, func_item, func_insn, 1, FALSE, func_insn->code, FALSE, TRUE);
-      continue;
+    {
+      int why = -1;
+      if (called_func->first_lref != NULL || called_func->vararg_p || called_func->jret_p
+          || !inline_expand_ok_p (func_insn->code, called_func_insns_num, func_insns_num,
+                                  original_func_insns_num, &why)) {
+        if (why == 0)
+          mir_link_stats.skipped_callee++;
+        else if (why == 1)
+          mir_link_stats.skipped_growth++;
+        else if (why == 2)
+          mir_link_stats.skipped_cap++;
+        else if (why == 3)
+          mir_link_stats.skipped_level++;
+        skip_inline_call (ctx, func_item, func_insn);
+        continue;
+      }
     }
     func_insns_num += called_func_insns_num;
     inlined_calls++;
@@ -4868,6 +5000,16 @@ static void process_inlines (MIR_context_t ctx, MIR_item_t func_item) {
     MIR_append_insn (ctx, func_item, insn);
   }
   if (curr_label_num < new_label_num) curr_label_num = new_label_num;
+  {
+    size_t n = DLIST_LENGTH (MIR_insn_t, func->insns);
+    if (n > mir_link_stats.max_func_insns) {
+      const char *nm = func->name;
+      mir_link_stats.max_func_insns = (unsigned long) n;
+      if (nm == NULL) nm = "?";
+      strncpy (mir_link_stats.max_func_name, nm, sizeof (mir_link_stats.max_func_name) - 1);
+      mir_link_stats.max_func_name[sizeof (mir_link_stats.max_func_name) - 1] = '\0';
+    }
+  }
 }
 
 /* New Page */

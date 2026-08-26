@@ -22,6 +22,9 @@ extern void MIR_gen_set_debug_level (MIR_context_t ctx, int debug_level);
 extern void MIR_gen_set_save_relocs (MIR_context_t ctx, unsigned int level);
 extern void MIR_gen_set_optimize_level (MIR_context_t ctx, unsigned int level);
 extern void *MIR_gen (MIR_context_t ctx, MIR_item_t func_item);
+/* After a MIR_link eager-gen (or a sequence of MIR_gen): total gen time
+   plus the slowest functions.  Safe with f == NULL (no-op). */
+extern void MIR_gen_dump_timing (FILE *f);
 /* After MIR_gen of all funcs with save_relocs: module-level .mir.addrpool
    (PIC GOT-shaped slots).  bytes/relocs valid until MIR_gen_finish. */
 extern void MIR_gen_get_addrpool (MIR_context_t ctx, const uint8_t **bytes, size_t *len,
