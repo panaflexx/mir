@@ -2526,8 +2526,10 @@ void MIR_link (MIR_context_t ctx, void (*set_interface) (MIR_context_t ctx, MIR_
       }
   }
   mir_link_stats.simplify_ms = (real_usec_time () - t0) / 1000.0;
+#if defined(MIR_DEBUG)
   fprintf (stderr, "  [MIR] simplify %.0f msec\n", mir_link_stats.simplify_ms);
   fflush (stderr);
+#endif
   t0 = real_usec_time ();
   for (size_t i = 0; i < VARR_LENGTH (MIR_module_t, modules_to_link); i++) {
     m = VARR_GET (MIR_module_t, modules_to_link, i);
@@ -2572,6 +2574,7 @@ void MIR_link (MIR_context_t ctx, void (*set_interface) (MIR_context_t ctx, MIR_
   }
   mir_link_stats.inline_ms = (real_usec_time () - t0) / 1000.0;
   simplify_harvest_inline_stats (ctx);
+#if defined(MIR_DEBUG)
   fprintf (stderr,
            "  [MIR] inlines %.0f msec (calls=%lu, insns %lu -> %lu, skip callee=%lu growth=%lu "
            "cap=%lu level=%lu)\n",
@@ -2582,6 +2585,7 @@ void MIR_link (MIR_context_t ctx, void (*set_interface) (MIR_context_t ctx, MIR_
     fprintf (stderr, "  [MIR] largest after inline: %s (%lu insns)\n", mir_link_stats.max_func_name,
              mir_link_stats.max_func_insns);
   fflush (stderr);
+#endif
   t0 = real_usec_time ();
   if (set_interface != NULL) {
     while (VARR_LENGTH (MIR_module_t, modules_to_link) != 0) {
@@ -2596,8 +2600,10 @@ void MIR_link (MIR_context_t ctx, void (*set_interface) (MIR_context_t ctx, MIR_
     set_interface (ctx, NULL); /* finish interface setting */
   }
   mir_link_stats.interface_ms = (real_usec_time () - t0) / 1000.0;
+#if defined(MIR_DEBUG)
   fprintf (stderr, "  [MIR] gen/interface %.0f msec\n", mir_link_stats.interface_ms);
   fflush (stderr);
+#endif
 }
 
 static const char *insn_name (MIR_insn_code_t code) {
