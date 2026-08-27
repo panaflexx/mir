@@ -2705,6 +2705,8 @@ static ssa_edge_t add_ssa_edge_dup (gen_ctx_t gen_ctx, bb_insn_t def, int def_op
 static void free_ssa_edge (gen_ctx_t gen_ctx, ssa_edge_t ssa_edge) { gen_free (gen_ctx, ssa_edge); }
 
 static void remove_ssa_edge (gen_ctx_t gen_ctx, ssa_edge_t ssa_edge) {
+  MIR_op_t *use_op;
+
   if (ssa_edge->prev_use != NULL) {
     ssa_edge->prev_use->next_use = ssa_edge->next_use;
   } else {
@@ -2713,8 +2715,15 @@ static void remove_ssa_edge (gen_ctx_t gen_ctx, ssa_edge_t ssa_edge) {
     op_ref->data = ssa_edge->next_use;
   }
   if (ssa_edge->next_use != NULL) ssa_edge->next_use->prev_use = ssa_edge->prev_use;
-  gen_assert (ssa_edge->use->insn->ops[ssa_edge->use_op_num].data == ssa_edge);
-  ssa_edge->use->insn->ops[ssa_edge->use_op_num].data = NULL;
+  /* A VAR_MEM operand stores only one use-side edge for both base and index
+     (add_ssa_edge_dup overwrites .data).  Clearing is skippable when this
+     edge is the overwritten one; the def-side is already unlinked. */
+  use_op = &ssa_edge->use->insn->ops[ssa_edge->use_op_num];
+  if (use_op->data == ssa_edge) {
+    use_op->data = NULL;
+  }
+  /* else: stale use-list entry (VAR_MEM base+index share one .data slot, or a
+     conventional-SSA copy left a superseded edge).  Def-side is unlinked. */
   free_ssa_edge (gen_ctx, ssa_edge);
 }
 
@@ -6327,8 +6336,13 @@ static void ssa_combine (gen_ctx_t gen_ctx) {  // tied reg, alias ???
       }
       for (size_t i = 0; i < insn->nops; i++) {
         if (insn->ops[i].mode != MIR_OP_VAR_MEM) continue;
+        /* Indexed mem that survived simplify (rare) keeps its index; folding
+           ±const through it trips remove_ssa_edge on sqlite3.c because a
+           VAR_MEM operand only stores one SSA edge for both base and index.
+           The usual path is mem[addr] after simplify, then update_addr_p. */
+        if (insn->ops[i].u.var_mem.index != MIR_NON_VAR) continue;
         if (!update_addr_p (gen_ctx, bb, &insn->ops[i], &temp_op, &addr_info)) continue;
-        remove_ssa_edge (gen_ctx, insn->ops[i].data);
+        if (insn->ops[i].data != NULL) remove_ssa_edge (gen_ctx, insn->ops[i].data);
         insn->ops[i].u.var_mem.disp = addr_info.disp;
         insn->ops[i].u.var_mem.base = insn->ops[i].u.var_mem.index = MIR_NON_VAR;
         if (addr_info.base != NULL) {
@@ -8594,11 +8608,10 @@ static MIR_reg_t add_ld_st (gen_ctx_t gen_ctx, MIR_op_t *mem_op, MIR_reg_t loc, 
 }
 
 /* Collect pseudo regs whose sole definition is `mov reg, int_const`.  A
-   spilled const reg needs no per-use stack reload: each use either folds the
-   immediate into the insn or reloads it with a mov.  The def store is kept
-   (address-taken or otherwise slot-read regs stay consistent) — the win is
-   killing the per-use loads.  Conservative: any other (or second) out-def
-   or an address-of kills the reg. */
+   spilled const reg needs no stack traffic: rewrite drops the def store and
+   each use either folds the immediate into the insn or rematerializes it
+   with a mov.  Conservative: any other (or second) out-def or an address-of
+   kills the reg. */
 static void collect_remat_consts (gen_ctx_t gen_ctx) {
   MIR_context_t ctx = gen_ctx->ctx;
   MIR_insn_t insn;
@@ -8649,7 +8662,7 @@ static void collect_remat_consts (gen_ctx_t gen_ctx) {
 }
 
 static int remat_const_reg_p (gen_ctx_t gen_ctx, MIR_reg_t reg) {
-  return reg > MAX_HARD_REG && reg <= get_max_var (gen_ctx)
+  return remat_const_regs != NULL && reg > MAX_HARD_REG && reg <= get_max_var (gen_ctx)
          && bitmap_bit_p (remat_const_regs, reg);
 }
 
@@ -9053,6 +9066,15 @@ static int rewrite_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, MIR_reg_t base_reg,
         *op = MIR_new_int_op (ctx, (int64_t) VARR_GET (uint64_t, remat_vals, op->u.var));
         if (target_insn_ok_p (gen_ctx, insn)) break;
         *op = saved_op;
+      }
+      /* Spilled remat const def (`mov r, $imm`): drop the store.  Uses
+         rematerialize; the slot is never read.  Turn into a noop move so
+         the existing mov-to-self deletion removes it. */
+      if (out_p && loc > MAX_HARD_REG && remat_const_reg_p (gen_ctx, op->u.var)
+          && insn->code == MIR_MOV
+          && (insn->ops[1].mode == MIR_OP_INT || insn->ops[1].mode == MIR_OP_UINT)) {
+        insn->ops[0] = insn->ops[1] = _MIR_new_var_op (ctx, TEMP_INT_HARD_REG1);
+        break;
       }
       if (!MIR_addr_code_p (insn->code) && i == 0 && loc > MAX_HARD_REG
           && try_spilled_reg_mem (gen_ctx, insn, (int) i, loc, base_reg))
@@ -9468,6 +9490,7 @@ static void init_ra (gen_ctx_t gen_ctx) {
   VARR_CREATE (spill_cache_el_t, spill_cache, alloc, 0);
   spill_cache_age = 0;
   conflict_locs1 = bitmap_create2 (alloc, 3 * MAX_HARD_REG / 2);
+  remat_const_regs = remat_killed = NULL;
   VARR_CREATE (uint64_t, remat_vals, alloc, 0);
 }
 
@@ -9493,6 +9516,7 @@ static void finish_ra (gen_ctx_t gen_ctx) {
   finish_lr_gap_tab (gen_ctx);
   VARR_DESTROY (spill_cache_el_t, spill_cache);
   bitmap_destroy (conflict_locs1);
+  VARR_DESTROY (uint64_t, remat_vals);
   gen_free (gen_ctx, gen_ctx->ra_ctx);
   gen_ctx->ra_ctx = NULL;
 }
