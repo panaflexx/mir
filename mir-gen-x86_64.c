@@ -1780,10 +1780,13 @@ static struct pattern patterns[] = {
     {ICODES, "r r i2", "Y 69 r0 R1 I2", 0},  /* imul r0,r1,i32*/ \
     {ICODES, "r m2 i2", "Y 69 r0 m1 I2", 0}, /* imul r0,m1,i32*/
 
-  IMULL (MIR_MUL, MIR_MULS)
+  /* Scale 2/4/8 before 3-operand imul.  Replacement is am (index*scale),
+     not ap (base+index/disp) — the old ap form was dest=src+imm, so the
+     pattern had to sit behind imul to stay unused. */
+  {MIR_MUL, "r r s", "X 8D r0 am", 0},  /* lea r0,(,r1,s2)*/
+  {MIR_MULS, "r r s", "Y 8D r0 am", 0}, /* lea r0,(,r1,s2)*/
 
-    {MIR_MUL, "r r s", "X 8D r0 ap", 0}, /* lea r0,(,r1,s2)*/
-  {MIR_MULS, "r r s", "Y 8D r0 ap", 0},  /* lea r0,(,r1,s2)*/
+  IMULL (MIR_MUL, MIR_MULS)
 
   IMULL (MIR_MULO, MIR_MULOS)
 
@@ -2541,6 +2544,7 @@ static int get_max_insn_size (gen_ctx_t gen_ctx MIR_UNUSED, const char *replacem
             disp32_p = TRUE;
         } else {
           gen_assert (ch == 'm');
+          disp32_p = TRUE; /* SIB index*scale, no base: always disp32 */
         }
         break;
       case 'i':

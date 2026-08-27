@@ -3500,6 +3500,16 @@ static int power2_int_op (ssa_edge_t se, MIR_op_t **op_ref) {
   return (int) gen_int_log2 (op->u.i);
 }
 
+static int mov_int_op (ssa_edge_t se, int64_t *c) {
+  MIR_op_t *op;
+
+  if (se == NULL || se->def->insn->code != MIR_MOV) return FALSE;
+  op = &se->def->insn->ops[1];
+  if (op->mode != MIR_OP_INT && op->mode != MIR_OP_UINT) return FALSE;
+  *c = op->u.i;
+  return TRUE;
+}
+
 static MIR_insn_t transform_mul_div (gen_ctx_t gen_ctx, MIR_insn_t insn) {
   MIR_context_t ctx = gen_ctx->ctx;
   MIR_insn_t new_insns[7];
@@ -3582,6 +3592,106 @@ static MIR_insn_t transform_mul_div (gen_ctx_t gen_ctx, MIR_insn_t insn) {
     redirect_def (gen_ctx, insn, new_insns[6], FALSE);
     n = 7;
   }
+  DEBUG (2, {
+    for (int i = 0; i < n; i++) {
+      fprintf (debug_file, i == 0 ? "      adding " : "        and ");
+      print_bb_insn (gen_ctx, new_insns[i]->data, TRUE);
+    }
+    fprintf (debug_file, "        and deleting ");
+    print_bb_insn (gen_ctx, insn->data, TRUE);
+  });
+  ssa_delete_insn (gen_ctx, insn);
+  return new_insns[n - 1];
+}
+
+/* dest = src * C when C = (2^m ± 1) << k: shift/mul, add/sub, optional shift.
+   Trailing *{2,4,8} is what ssa_combine folds into x86 scale, so i*56 / i*24
+   become lea/sub + mem[base,t,8] instead of imul $imm.  *2/*4/*8 is kept as
+   MUL (not LSH) so the x86 matcher can emit lea dest,(,src,scale). */
+static MIR_insn_code_t mul_scale_code (int muls_p, int sh, int64_t *imm) {
+  if (sh >= 1 && sh <= 3) {
+    *imm = (int64_t) 1 << sh;
+    return muls_p ? MIR_MULS : MIR_MUL;
+  }
+  *imm = sh;
+  return muls_p ? MIR_LSHS : MIR_LSH;
+}
+
+static MIR_insn_t transform_mul_imm (gen_ctx_t gen_ctx, MIR_insn_t insn) {
+  MIR_context_t ctx = gen_ctx->ctx;
+  MIR_func_t func = curr_func_item->u.func;
+  MIR_insn_t new_insns[5];
+  MIR_op_t src_op, dest_op, t_sh, t_odd, t_mid, tmp;
+  MIR_insn_code_t scale_m, scale_k, add_code;
+  ssa_edge_t se_src;
+  int64_t c, odd, imm_m, imm_k;
+  int n, m, k, add_p, max_sh, sh, muls_p;
+
+  if (insn->code != MIR_MUL && insn->code != MIR_MULS) return insn;
+  if (insn->ops[0].mode != MIR_OP_VAR || insn->ops[1].mode != MIR_OP_VAR
+      || insn->ops[2].mode != MIR_OP_VAR)
+    return insn;
+  if (!mov_int_op (insn->ops[2].data, &c)) {
+    if (!mov_int_op (insn->ops[1].data, &c)) return insn;
+    tmp = insn->ops[1];
+    insn->ops[1] = insn->ops[2];
+    insn->ops[2] = tmp;
+    ((ssa_edge_t) insn->ops[1].data)->use_op_num = 1;
+    ((ssa_edge_t) insn->ops[2].data)->use_op_num = 2;
+  }
+  if (c <= 1) return insn;
+  odd = c;
+  for (k = 0; (odd & 1) == 0; k++, odd >>= 1);
+  if (odd <= 1) return insn; /* leftover power of two: transform_mul_div's job */
+  add_p = FALSE;
+  m = 0;
+  if ((sh = (int) gen_int_log2 (odd - 1)) > 0) {
+    m = sh;
+    add_p = TRUE;
+  } else if ((sh = (int) gen_int_log2 (odd + 1)) > 0) {
+    m = sh;
+  } else {
+    return insn;
+  }
+  muls_p = insn->code == MIR_MULS;
+  max_sh = muls_p ? 31 : 63;
+  if (m >= max_sh || k >= max_sh) return insn;
+  scale_m = mul_scale_code (muls_p, m, &imm_m);
+  scale_k = mul_scale_code (muls_p, k, &imm_k);
+  add_code = add_p ? (muls_p ? MIR_ADDS : MIR_ADD) : (muls_p ? MIR_SUBS : MIR_SUB);
+  se_src = insn->ops[1].data;
+  if (se_src == NULL) return insn;
+  src_op = insn->ops[1];
+  src_op.data = NULL;
+  dest_op = insn->ops[0];
+  t_sh = _MIR_new_var_op (ctx, gen_new_temp_reg (gen_ctx, MIR_T_I64, func));
+  t_odd = _MIR_new_var_op (ctx, gen_new_temp_reg (gen_ctx, MIR_T_I64, func));
+  n = 0;
+  new_insns[n++] = MIR_new_insn (ctx, MIR_MOV, t_sh, MIR_new_int_op (ctx, imm_m));
+  new_insns[n++] = MIR_new_insn (ctx, scale_m, t_odd, src_op, t_sh);
+  if (k == 0) {
+    new_insns[n] = MIR_new_insn (ctx, add_code, dest_op, t_odd, src_op);
+    new_insns[n]->ops[1].data = new_insns[n]->ops[2].data = NULL;
+    n++;
+  } else {
+    t_mid = _MIR_new_var_op (ctx, gen_new_temp_reg (gen_ctx, MIR_T_I64, func));
+    new_insns[n] = MIR_new_insn (ctx, add_code, t_mid, t_odd, src_op);
+    new_insns[n]->ops[2].data = NULL;
+    n++;
+    t_sh = _MIR_new_var_op (ctx, gen_new_temp_reg (gen_ctx, MIR_T_I64, func));
+    new_insns[n++] = MIR_new_insn (ctx, MIR_MOV, t_sh, MIR_new_int_op (ctx, imm_k));
+    new_insns[n++] = MIR_new_insn (ctx, scale_k, dest_op, t_mid, t_sh);
+  }
+  for (int i = 0; i < n; i++) gen_add_insn_before (gen_ctx, insn, new_insns[i]);
+  add_ssa_edge (gen_ctx, se_src->def, se_src->def_op_num, new_insns[1]->data, 1);
+  add_ssa_edge (gen_ctx, new_insns[0]->data, 0, new_insns[1]->data, 2);
+  add_ssa_edge (gen_ctx, new_insns[1]->data, 0, new_insns[2]->data, 1);
+  add_ssa_edge (gen_ctx, se_src->def, se_src->def_op_num, new_insns[2]->data, 2);
+  if (k != 0) {
+    add_ssa_edge (gen_ctx, new_insns[2]->data, 0, new_insns[4]->data, 1);
+    add_ssa_edge (gen_ctx, new_insns[3]->data, 0, new_insns[4]->data, 2);
+  }
+  redirect_def (gen_ctx, insn, new_insns[n - 1], FALSE);
   DEBUG (2, {
     for (int i = 0; i < n; i++) {
       fprintf (debug_file, i == 0 ? "      adding " : "        and ");
@@ -3699,6 +3809,7 @@ static void copy_prop (gen_ctx_t gen_ctx) {
         continue;
       }
       insn = transform_mul_div (gen_ctx, insn);
+      insn = transform_mul_imm (gen_ctx, insn);
       bb_insn = insn->data;
       w = get_ext_params (insn->code, &sign_p);
       if (w == 0 || insn->ops[1].mode != MIR_OP_VAR) continue;
