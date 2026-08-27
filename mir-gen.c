@@ -3000,6 +3000,17 @@ static void collect_semi_pruned_defs (gen_ctx_t gen_ctx) {
   }
   for (i = MAX_HARD_REG + 1; i <= max_var; i++)
     if (def_bb[i] == (size_t) -1) bitmap_set_bit_p (non_local_regs, i);
+  /* Args carry an implicit definition at the entry BB, so any explicit def makes
+     the arg multi-def even when the def and all its uses sit in one BB (e.g. a
+     loop param updated in the loop header).  Without this no phi is created and
+     the uses wrongly read the entry value on every iteration (dbra-1.c). */
+  {
+    MIR_reg_t last_arg = MAX_HARD_REG + curr_func_item->u.func->nargs;
+
+    if (last_arg > max_var) last_arg = max_var;
+    for (i = MAX_HARD_REG + 1; i <= last_arg; i++)
+      if (def_bb[i] != 0) bitmap_set_bit_p (non_local_regs, i);
+  }
 
   if (gen_profile_enabled ()) {
     size_t nl = 0, loc = 0;
@@ -7738,6 +7749,13 @@ struct ra_ctx {
   VARR (spill_cache_el_t) * spill_cache;
   uint32_t spill_cache_age;
   bitmap_t conflict_locs1;
+  /* Constant rematerialization: pseudo regs whose single def is `mov r, int`.
+     A spilled const reg needs no stack traffic: the def store is dropped and
+     each use either folds the immediate into the insn or reloads it with a
+     mov.  Bitmaps are sized to max_var+1 per function; vals holds the
+     constant. */
+  bitmap_t remat_const_regs, remat_killed;
+  VARR (uint64_t) * remat_vals;
   reg_info_t *curr_reg_infos;
   int in_reloads_num, out_reloads_num;
   insn_reload_t in_reloads[MAX_INSN_RELOADS], out_reloads[MAX_INSN_RELOADS];
@@ -7759,6 +7777,9 @@ struct ra_ctx {
 #define spill_cache gen_ctx->ra_ctx->spill_cache
 #define spill_cache_age gen_ctx->ra_ctx->spill_cache_age
 #define conflict_locs1 gen_ctx->ra_ctx->conflict_locs1
+#define remat_const_regs gen_ctx->ra_ctx->remat_const_regs
+#define remat_killed gen_ctx->ra_ctx->remat_killed
+#define remat_vals gen_ctx->ra_ctx->remat_vals
 #define curr_reg_infos gen_ctx->ra_ctx->curr_reg_infos
 #define in_reloads_num gen_ctx->ra_ctx->in_reloads_num
 #define out_reloads_num gen_ctx->ra_ctx->out_reloads_num
@@ -8572,6 +8593,66 @@ static MIR_reg_t add_ld_st (gen_ctx_t gen_ctx, MIR_op_t *mem_op, MIR_reg_t loc, 
   return hard_reg;
 }
 
+/* Collect pseudo regs whose sole definition is `mov reg, int_const`.  A
+   spilled const reg needs no per-use stack reload: each use either folds the
+   immediate into the insn or reloads it with a mov.  The def store is kept
+   (address-taken or otherwise slot-read regs stay consistent) — the win is
+   killing the per-use loads.  Conservative: any other (or second) out-def
+   or an address-of kills the reg. */
+static void collect_remat_consts (gen_ctx_t gen_ctx) {
+  MIR_context_t ctx = gen_ctx->ctx;
+  MIR_insn_t insn;
+  MIR_reg_t max_var = get_max_var (gen_ctx), reg;
+  size_t i, nops;
+
+  remat_const_regs = bitmap_create2 (gen_alloc (gen_ctx), max_var + 1);
+  remat_killed = bitmap_create2 (gen_alloc (gen_ctx), max_var + 1);
+  VARR_TRUNC (uint64_t, remat_vals, 0);
+  for (reg = 0; reg <= max_var; reg++) VARR_PUSH (uint64_t, remat_vals, 0);
+  for (insn = DLIST_HEAD (MIR_insn_t, curr_func_item->u.func->insns); insn != NULL;
+       insn = DLIST_NEXT (MIR_insn_t, insn)) {
+    if (MIR_addr_code_p (insn->code) && insn->ops[1].mode == MIR_OP_VAR
+        && insn->ops[1].u.var > MAX_HARD_REG && insn->ops[1].u.var <= max_var) {
+      /* address-taken: the slot is the value; remat would bypass it */
+      bitmap_clear_bit_p (remat_const_regs, insn->ops[1].u.var);
+      bitmap_set_bit_p (remat_killed, insn->ops[1].u.var);
+    }
+    if (insn->code == MIR_MOV && insn->ops[0].mode == MIR_OP_VAR
+        && (insn->ops[1].mode == MIR_OP_INT || insn->ops[1].mode == MIR_OP_UINT)) {
+      reg = insn->ops[0].u.var;
+      if (reg > MAX_HARD_REG && reg <= max_var) {
+        if (bitmap_bit_p (remat_const_regs, reg)) { /* second const def */
+          bitmap_clear_bit_p (remat_const_regs, reg);
+          bitmap_set_bit_p (remat_killed, reg);
+        } else if (!bitmap_bit_p (remat_killed, reg)) {
+          bitmap_set_bit_p (remat_const_regs, reg);
+          VARR_SET (uint64_t, remat_vals, reg,
+                    insn->ops[1].mode == MIR_OP_INT ? (uint64_t) insn->ops[1].u.i
+                                                    : insn->ops[1].u.u);
+        }
+      }
+      continue;
+    }
+    nops = MIR_insn_nops (ctx, insn);
+    for (i = 0; i < nops; i++) {
+      int out_p;
+
+      if (insn->ops[i].mode != MIR_OP_VAR) continue;
+      MIR_insn_op_mode (ctx, insn, i, &out_p);
+      if (!out_p) continue;
+      reg = insn->ops[i].u.var;
+      if (reg <= MAX_HARD_REG || reg > max_var) continue;
+      bitmap_clear_bit_p (remat_const_regs, reg);
+      bitmap_set_bit_p (remat_killed, reg);
+    }
+  }
+}
+
+static int remat_const_reg_p (gen_ctx_t gen_ctx, MIR_reg_t reg) {
+  return reg > MAX_HARD_REG && reg <= get_max_var (gen_ctx)
+         && bitmap_bit_p (remat_const_regs, reg);
+}
+
 static MIR_reg_t get_reload_hreg (gen_ctx_t gen_ctx, MIR_reg_t var, MIR_reg_t type, int out_p) {
   MIR_reg_t hr;
   insn_reload_t *reloads = out_p ? out_reloads : in_reloads;
@@ -8604,6 +8685,17 @@ static MIR_reg_t change_reg (gen_ctx_t gen_ctx, MIR_op_t *mem_op, MIR_reg_t reg,
   MIR_reg_t loc = VARR_GET (MIR_reg_t, reg_renumber, reg);
   if (loc <= MAX_HARD_REG) return loc;
   MIR_type_t type = MIR_reg_type (ctx, reg - MAX_HARD_REG, curr_func_item->u.func);
+  if (!out_p && remat_const_reg_p (gen_ctx, reg)) {
+    /* Spilled constant: rematerialize the immediate instead of a stack reload. */
+    MIR_reg_t hr = get_reload_hreg (gen_ctx, reg, type, out_p);
+    MIR_insn_t mov_insn
+      = MIR_new_insn (ctx, MIR_MOV, _MIR_new_var_op (ctx, hr),
+                      MIR_new_int_op (ctx, (int64_t) VARR_GET (uint64_t, remat_vals, reg)));
+
+    setup_used_hard_regs (gen_ctx, MIR_T_I64, hr);
+    gen_add_insn_before (gen_ctx, insn, mov_insn);
+    return hr;
+  }
   MIR_reg_t reload_hreg = get_reload_hreg (gen_ctx, reg, type, out_p);
   MIR_reg_t temp_addr_hreg
     = (out_p || type != MIR_T_I64 ? get_reload_hreg (gen_ctx, MIR_NON_VAR, MIR_T_I64, out_p)
@@ -8659,6 +8751,32 @@ static void spill_restore_reg (gen_ctx_t gen_ctx, MIR_reg_t reg, MIR_reg_t base_
   MIR_op_mode_t data_mode = type2mode (type);
   MIR_reg_t hard_reg = VARR_GET (MIR_reg_t, reg_renumber, reg);
   gen_assert (hard_reg <= MAX_HARD_REG);
+  if (remat_const_reg_p (gen_ctx, reg)) {
+    /* Const reg: no store is ever needed; a restore rematerializes the
+       immediate into the assigned hard reg. */
+    if (restore_p) {
+      MIR_insn_t new_insn
+        = MIR_new_insn (ctx, MIR_MOV, _MIR_new_var_op (ctx, hard_reg),
+                        MIR_new_int_op (ctx, (int64_t) VARR_GET (uint64_t, remat_vals, reg)));
+      bb_insn_t bb_insn, new_bb_insn;
+
+      if (after_p)
+        MIR_insert_insn_after (ctx, curr_func_item, anchor, new_insn);
+      else
+        MIR_insert_insn_before (ctx, curr_func_item, anchor, new_insn);
+      if (optimize_level == 0) {
+        new_insn->data = get_insn_data_bb (anchor);
+      } else {
+        bb_insn = anchor->data;
+        new_bb_insn = create_bb_insn (gen_ctx, new_insn, bb_insn->bb);
+        if (after_p)
+          DLIST_INSERT_AFTER (bb_insn_t, bb_insn->bb->bb_insns, bb_insn, new_bb_insn);
+        else
+          DLIST_INSERT_BEFORE (bb_insn_t, bb_insn->bb->bb_insns, bb_insn, new_bb_insn);
+      }
+    }
+    return;
+  }
   mem_loc = get_spill_mem_loc (gen_ctx, reg);
   DEBUG (2, { fprintf (debug_file, "    %s r%d:", restore_p ? "Restore" : "Spill", reg); });
   add_ld_st (gen_ctx, &mem_op, mem_loc, base_reg, data_mode, hard_reg, !restore_p,
@@ -8927,6 +9045,15 @@ static int rewrite_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, MIR_reg_t base_reg,
                                        : MIR_OP_INT;
       }
       MIR_reg_t loc = VARR_GET (MIR_reg_t, reg_renumber, op->u.var);
+      if (!out_p && loc > MAX_HARD_REG && insn->code != MIR_USE && !MIR_addr_code_p (insn->code)
+          && remat_const_reg_p (gen_ctx, op->u.var)) {
+        /* Spilled constant: try folding the immediate right into the insn;
+           otherwise change_reg rematerializes it into a reload hard reg. */
+        MIR_op_t saved_op = *op;
+        *op = MIR_new_int_op (ctx, (int64_t) VARR_GET (uint64_t, remat_vals, op->u.var));
+        if (target_insn_ok_p (gen_ctx, insn)) break;
+        *op = saved_op;
+      }
       if (!MIR_addr_code_p (insn->code) && i == 0 && loc > MAX_HARD_REG
           && try_spilled_reg_mem (gen_ctx, insn, (int) i, loc, base_reg))
         break;
@@ -9292,6 +9419,7 @@ static void reg_alloc (gen_ctx_t gen_ctx) {
   _pt = real_usec_time ();
   assign (gen_ctx);
   gen_profile_mark ("  RA.assign", _pt);
+  collect_remat_consts (gen_ctx);
   if (gen_profile_enabled ())
     fprintf (stderr, "  PROF   stack_slots=%u\n", (unsigned) func_stack_slots_num);
 
@@ -9340,6 +9468,7 @@ static void init_ra (gen_ctx_t gen_ctx) {
   VARR_CREATE (spill_cache_el_t, spill_cache, alloc, 0);
   spill_cache_age = 0;
   conflict_locs1 = bitmap_create2 (alloc, 3 * MAX_HARD_REG / 2);
+  VARR_CREATE (uint64_t, remat_vals, alloc, 0);
 }
 
 static void finish_ra (gen_ctx_t gen_ctx) {
