@@ -643,6 +643,7 @@ struct bb {
   DLIST (out_edge_t) out_edges;
   DLIST (bb_insn_t) bb_insns;
   unsigned char call_p;        /* used in mem avail calculation, true if there is a call in BB */
+  unsigned char call_alloca_p; /* call/atomic in BB may clobber alloca (arg or escape) */
   unsigned char flag;          /* used in different calculation */
   unsigned char reachable_p;   /* reachable if its label is used as value */
   bitmap_t in, out, gen, kill; /* var bitmaps for different data flow problems */
@@ -1013,7 +1014,7 @@ static bb_t create_bb (gen_ctx_t gen_ctx, MIR_insn_t insn) {
   DLIST_INIT (bb_insn_t, bb->bb_insns);
   DLIST_INIT (in_edge_t, bb->in_edges);
   DLIST_INIT (out_edge_t, bb->out_edges);
-  bb->call_p = bb->flag = bb->reachable_p = FALSE;
+  bb->call_p = bb->call_alloca_p = bb->flag = bb->reachable_p = FALSE;
   bb->in = bitmap_create2 (alloc, DEFAULT_INIT_BITMAP_BITS_NUM);
   bb->out = bitmap_create2 (alloc, DEFAULT_INIT_BITMAP_BITS_NUM);
   bb->gen = bitmap_create2 (alloc, DEFAULT_INIT_BITMAP_BITS_NUM);
@@ -3704,6 +3705,443 @@ static MIR_insn_t transform_mul_imm (gen_ctx_t gen_ctx, MIR_insn_t insn) {
   return new_insns[n - 1];
 }
 
+static MIR_insn_t replace_bin_with_mov (gen_ctx_t gen_ctx, MIR_insn_t insn, int src_op_num) {
+  MIR_context_t ctx = gen_ctx->ctx;
+  MIR_insn_t mov;
+  ssa_edge_t se = insn->ops[src_op_num].data;
+
+  mov = MIR_new_insn (ctx, MIR_MOV, insn->ops[0], insn->ops[src_op_num]);
+  mov->ops[1].data = NULL;
+  gen_add_insn_before (gen_ctx, insn, mov);
+  redirect_def (gen_ctx, insn, mov, FALSE);
+  if (se != NULL) add_ssa_edge (gen_ctx, se->def, se->def_op_num, mov->data, 1);
+  DEBUG (2, {
+    fprintf (debug_file, "      adding ");
+    print_bb_insn (gen_ctx, mov->data, TRUE);
+    fprintf (debug_file, "        and deleting ");
+    print_bb_insn (gen_ctx, insn->data, TRUE);
+  });
+  ssa_delete_insn (gen_ctx, insn);
+  return mov;
+}
+
+/* x±0, x|0, x^0, x&-1 → copy.  Kills the VdbeExec dispatch `sub $0,%ecx`. */
+static MIR_insn_t transform_ident_imm (gen_ctx_t gen_ctx, MIR_insn_t insn) {
+  MIR_op_t tmp;
+  int64_t c;
+  MIR_insn_code_t code = insn->code;
+  int comm_p = FALSE, src;
+
+  if (insn->ops[0].mode != MIR_OP_VAR || insn->ops[1].mode != MIR_OP_VAR
+      || insn->ops[2].mode != MIR_OP_VAR)
+    return insn;
+  switch (code) {
+  case MIR_ADD:
+  case MIR_ADDS:
+  case MIR_OR:
+  case MIR_ORS:
+  case MIR_XOR:
+  case MIR_XORS:
+  case MIR_AND:
+  case MIR_ANDS: comm_p = TRUE; break;
+  case MIR_SUB:
+  case MIR_SUBS: break;
+  default: return insn;
+  }
+  if (!mov_int_op (insn->ops[2].data, &c)) {
+    if (!comm_p || !mov_int_op (insn->ops[1].data, &c)) return insn;
+    tmp = insn->ops[1];
+    insn->ops[1] = insn->ops[2];
+    insn->ops[2] = tmp;
+    ((ssa_edge_t) insn->ops[1].data)->use_op_num = 1;
+    ((ssa_edge_t) insn->ops[2].data)->use_op_num = 2;
+  }
+  src = 1;
+  if (code == MIR_AND) {
+    if (c != -1) return insn; /* 64-bit: only ~0LL is identity; 0xffffffff clears the high half */
+  } else if (code == MIR_ANDS) {
+    if ((int32_t) c != -1) return insn;
+  } else if (c != 0) {
+    return insn;
+  }
+  return replace_bin_with_mov (gen_ctx, insn, src);
+}
+
+static int ceil_log2_u32 (uint32_t x) {
+  int n = 0;
+
+  if (x <= 1) return 0;
+  x--;
+  while (x) {
+    x >>= 1;
+    n++;
+  }
+  return n;
+}
+
+/* Unsigned 32-bit n/d = ((uint64_t) n * magic) >> shift, d not a power of 2. */
+static int udiv32_params (uint32_t d, uint32_t *magic, int *shift) {
+  int l, s;
+  uint64_t m, two_s;
+
+  if (d <= 1) return FALSE;
+  l = ceil_log2_u32 (d);
+  s = 32 + l - 1;
+  if (s <= 0 || s >= 64) return FALSE;
+  two_s = (uint64_t) 1 << s;
+  m = (two_s + (uint64_t) d - 1) / d;
+  if (m == 0 || m > 0xffffffffULL) return FALSE;
+  *magic = (uint32_t) m;
+  *shift = s;
+  return TRUE;
+}
+
+/* 32-bit const div: UDIVS via mul+shift; DIVS via branchless abs, unsigned
+   div, restore sign.  64-bit DIV/UDIV is transform_div64_imm (umulh magic). */
+static MIR_insn_t transform_div_imm (gen_ctx_t gen_ctx, MIR_insn_t insn) {
+  MIR_context_t ctx = gen_ctx->ctx;
+  MIR_func_t func = curr_func_item->u.func;
+  MIR_insn_t new_insns[16];
+  MIR_op_t src_op, dest_op, t[10], sh_op, mag_op;
+  ssa_edge_t se_src;
+  int64_t c;
+  uint32_t magic;
+  int n, sh, i, signed_p, dneg;
+  uint32_t du;
+
+  if (insn->code != MIR_UDIVS && insn->code != MIR_DIVS) return insn;
+  if (insn->ops[0].mode != MIR_OP_VAR || insn->ops[1].mode != MIR_OP_VAR
+      || insn->ops[2].mode != MIR_OP_VAR)
+    return insn;
+  if (!mov_int_op (insn->ops[2].data, &c)) return insn;
+  signed_p = insn->code == MIR_DIVS;
+  dneg = 0;
+  if (signed_p) {
+    if (c == (int64_t) (int32_t) 0x80000000 || c == 0 || c == 1 || c == -1) return insn;
+    if (c < 0) {
+      dneg = 1;
+      c = -c;
+    }
+    if (c > 0xffffffffLL) return insn;
+    du = (uint32_t) c;
+  } else {
+    if (c <= 1) return insn;
+    du = (uint32_t) c;
+  }
+  if ((du & (du - 1)) == 0) return insn; /* power of two: transform_mul_div */
+  if (!udiv32_params (du, &magic, &sh)) return insn;
+  se_src = insn->ops[1].data;
+  if (se_src == NULL) return insn;
+  src_op = insn->ops[1];
+  src_op.data = NULL;
+  dest_op = insn->ops[0];
+  for (i = 0; i < 8; i++) t[i] = _MIR_new_var_op (ctx, gen_new_temp_reg (gen_ctx, MIR_T_I64, func));
+  mag_op = _MIR_new_var_op (ctx, gen_new_temp_reg (gen_ctx, MIR_T_I64, func));
+  sh_op = _MIR_new_var_op (ctx, gen_new_temp_reg (gen_ctx, MIR_T_I64, func));
+  n = 0;
+  if (signed_p) {
+    /* n64=sext(src); sign=n64>>63; abs=(n64^sign)-sign; qpos=abs/d;
+       signed_q=(qpos^sign)-sign; dest = d<0 ? -signed_q : signed_q. */
+    new_insns[n++] = MIR_new_insn (ctx, MIR_EXT32, t[0], src_op);
+    new_insns[n++] = MIR_new_insn (ctx, MIR_MOV, t[1], MIR_new_int_op (ctx, 63));
+    new_insns[n++] = MIR_new_insn (ctx, MIR_RSH, t[2], t[0], t[1]);
+    new_insns[n++] = MIR_new_insn (ctx, MIR_XOR, t[3], t[0], t[2]);
+    new_insns[n++] = MIR_new_insn (ctx, MIR_SUB, t[4], t[3], t[2]);
+    new_insns[n++] = MIR_new_insn (ctx, MIR_MOV, mag_op, MIR_new_int_op (ctx, (int64_t) magic));
+    new_insns[n++] = MIR_new_insn (ctx, MIR_MUL, t[5], t[4], mag_op);
+    new_insns[n++] = MIR_new_insn (ctx, MIR_MOV, sh_op, MIR_new_int_op (ctx, sh));
+    new_insns[n++] = MIR_new_insn (ctx, MIR_URSH, t[6], t[5], sh_op);
+    new_insns[n++] = MIR_new_insn (ctx, MIR_XOR, t[7], t[6], t[2]);
+    if (dneg)
+      new_insns[n++] = MIR_new_insn (ctx, MIR_SUB, dest_op, t[2], t[7]);
+    else
+      new_insns[n++] = MIR_new_insn (ctx, MIR_SUB, dest_op, t[7], t[2]);
+  } else {
+    new_insns[n++] = MIR_new_insn (ctx, MIR_UEXT32, t[0], src_op);
+    new_insns[n++] = MIR_new_insn (ctx, MIR_MOV, mag_op, MIR_new_int_op (ctx, (int64_t) magic));
+    new_insns[n++] = MIR_new_insn (ctx, MIR_MUL, t[1], t[0], mag_op);
+    new_insns[n++] = MIR_new_insn (ctx, MIR_MOV, sh_op, MIR_new_int_op (ctx, sh));
+    new_insns[n++] = MIR_new_insn (ctx, MIR_URSH, dest_op, t[1], sh_op);
+  }
+  for (i = 0; i < n; i++) {
+    if (new_insns[i]->nops > 1) new_insns[i]->ops[1].data = NULL;
+    if (new_insns[i]->nops > 2) new_insns[i]->ops[2].data = NULL;
+    gen_add_insn_before (gen_ctx, insn, new_insns[i]);
+  }
+  if (signed_p) {
+    add_ssa_edge (gen_ctx, se_src->def, se_src->def_op_num, new_insns[0]->data, 1);
+    add_ssa_edge (gen_ctx, new_insns[0]->data, 0, new_insns[2]->data, 1);
+    add_ssa_edge (gen_ctx, new_insns[1]->data, 0, new_insns[2]->data, 2);
+    add_ssa_edge (gen_ctx, new_insns[0]->data, 0, new_insns[3]->data, 1);
+    add_ssa_edge (gen_ctx, new_insns[2]->data, 0, new_insns[3]->data, 2);
+    add_ssa_edge (gen_ctx, new_insns[3]->data, 0, new_insns[4]->data, 1);
+    add_ssa_edge (gen_ctx, new_insns[2]->data, 0, new_insns[4]->data, 2);
+    add_ssa_edge (gen_ctx, new_insns[4]->data, 0, new_insns[6]->data, 1);
+    add_ssa_edge (gen_ctx, new_insns[5]->data, 0, new_insns[6]->data, 2);
+    add_ssa_edge (gen_ctx, new_insns[6]->data, 0, new_insns[8]->data, 1);
+    add_ssa_edge (gen_ctx, new_insns[7]->data, 0, new_insns[8]->data, 2);
+    add_ssa_edge (gen_ctx, new_insns[8]->data, 0, new_insns[9]->data, 1);
+    add_ssa_edge (gen_ctx, new_insns[2]->data, 0, new_insns[9]->data, 2);
+    if (dneg) {
+      add_ssa_edge (gen_ctx, new_insns[2]->data, 0, new_insns[10]->data, 1);
+      add_ssa_edge (gen_ctx, new_insns[9]->data, 0, new_insns[10]->data, 2);
+    } else {
+      add_ssa_edge (gen_ctx, new_insns[9]->data, 0, new_insns[10]->data, 1);
+      add_ssa_edge (gen_ctx, new_insns[2]->data, 0, new_insns[10]->data, 2);
+    }
+  } else {
+    add_ssa_edge (gen_ctx, se_src->def, se_src->def_op_num, new_insns[0]->data, 1);
+    add_ssa_edge (gen_ctx, new_insns[0]->data, 0, new_insns[2]->data, 1);
+    add_ssa_edge (gen_ctx, new_insns[1]->data, 0, new_insns[2]->data, 2);
+    add_ssa_edge (gen_ctx, new_insns[2]->data, 0, new_insns[4]->data, 1);
+    add_ssa_edge (gen_ctx, new_insns[3]->data, 0, new_insns[4]->data, 2);
+  }
+  redirect_def (gen_ctx, insn, new_insns[n - 1], FALSE);
+  DEBUG (2, {
+    for (i = 0; i < n; i++) {
+      fprintf (debug_file, i == 0 ? "      adding " : "        and ");
+      print_bb_insn (gen_ctx, new_insns[i]->data, TRUE);
+    }
+    fprintf (debug_file, "        and deleting ");
+    print_bb_insn (gen_ctx, insn->data, TRUE);
+  });
+  ssa_delete_insn (gen_ctx, insn);
+  return new_insns[n - 1];
+}
+
+static MIR_op_t gen_temp_i64 (gen_ctx_t gen_ctx) {
+  return _MIR_new_var_op (gen_ctx->ctx,
+                          gen_new_temp_reg (gen_ctx, MIR_T_I64, curr_func_item->u.func));
+}
+
+/* Granlund-Montgomery unsigned 64-bit magic: n/d = (umulh(n,M)+n)>>post
+   when add_p, else umulh(n,M)>>post.  add_p uses the overflow-safe
+   ((n-q)>>1)+q >> (post-1) form. */
+static int udiv64_params (uint64_t d, uint64_t *magic, int *post, int *add_p) {
+#if !defined(__SIZEOF_INT128__)
+  (void) d;
+  (void) magic;
+  (void) post;
+  (void) add_p;
+  return FALSE;
+#else
+  uint64_t all1, nc, rem_2p_m1, inner;
+  int p;
+  unsigned __int128 two_p, m, nc_inner, two64;
+
+  if (d <= 1) return FALSE;
+  all1 = ~(uint64_t) 0;
+  nc = all1 - all1 % d;
+  two64 = (unsigned __int128) 1 << 64;
+  for (p = 64; p < 128; p++) {
+    two_p = (unsigned __int128) 1 << p;
+    rem_2p_m1 = (uint64_t) ((two_p - 1) % d);
+    inner = d - 1 - rem_2p_m1;
+    nc_inner = (unsigned __int128) nc * inner;
+    if (two_p > nc_inner) {
+      m = (two_p + d - 1 - rem_2p_m1) / d;
+      if (m >= two64) {
+        *magic = (uint64_t) (m - two64);
+        *add_p = TRUE;
+      } else {
+        *magic = (uint64_t) m;
+        *add_p = FALSE;
+      }
+      *post = p - 64;
+      return TRUE;
+    }
+  }
+  return FALSE;
+#endif
+}
+
+/* dest = high 64 bits of unsigned a*b, via 32-bit partial products. */
+static int emit_umulh (gen_ctx_t gen_ctx, MIR_insn_t *ns, int n, MIR_op_t dest, MIR_op_t a,
+                       MIR_op_t b) {
+  MIR_context_t ctx = gen_ctx->ctx;
+  MIR_op_t sh = gen_temp_i64 (gen_ctx), a0 = gen_temp_i64 (gen_ctx), a1 = gen_temp_i64 (gen_ctx);
+  MIR_op_t b0 = gen_temp_i64 (gen_ctx), b1 = gen_temp_i64 (gen_ctx), w0 = gen_temp_i64 (gen_ctx);
+  MIR_op_t w0h = gen_temp_i64 (gen_ctx), uv = gen_temp_i64 (gen_ctx), t = gen_temp_i64 (gen_ctx);
+  MIR_op_t w1 = gen_temp_i64 (gen_ctx), w2 = gen_temp_i64 (gen_ctx), p = gen_temp_i64 (gen_ctx);
+  MIR_op_t s = gen_temp_i64 (gen_ctx), ph = gen_temp_i64 (gen_ctx), hi = gen_temp_i64 (gen_ctx);
+  MIR_op_t h2 = gen_temp_i64 (gen_ctx);
+
+  ns[n++] = MIR_new_insn (ctx, MIR_MOV, sh, MIR_new_int_op (ctx, 32));
+  ns[n++] = MIR_new_insn (ctx, MIR_UEXT32, a0, a);
+  ns[n++] = MIR_new_insn (ctx, MIR_URSH, a1, a, sh);
+  ns[n++] = MIR_new_insn (ctx, MIR_UEXT32, b0, b);
+  ns[n++] = MIR_new_insn (ctx, MIR_URSH, b1, b, sh);
+  ns[n++] = MIR_new_insn (ctx, MIR_MUL, w0, a0, b0);
+  ns[n++] = MIR_new_insn (ctx, MIR_URSH, w0h, w0, sh);
+  ns[n++] = MIR_new_insn (ctx, MIR_MUL, uv, a1, b0);
+  ns[n++] = MIR_new_insn (ctx, MIR_ADD, t, uv, w0h);
+  ns[n++] = MIR_new_insn (ctx, MIR_UEXT32, w1, t);
+  ns[n++] = MIR_new_insn (ctx, MIR_URSH, w2, t, sh);
+  ns[n++] = MIR_new_insn (ctx, MIR_MUL, p, a0, b1);
+  ns[n++] = MIR_new_insn (ctx, MIR_ADD, s, p, w1);
+  ns[n++] = MIR_new_insn (ctx, MIR_URSH, ph, s, sh);
+  ns[n++] = MIR_new_insn (ctx, MIR_MUL, hi, a1, b1);
+  ns[n++] = MIR_new_insn (ctx, MIR_ADD, h2, hi, w2);
+  ns[n++] = MIR_new_insn (ctx, MIR_ADD, dest, h2, ph);
+  return n;
+}
+
+static void wire_new_insns_ssa (gen_ctx_t gen_ctx, MIR_insn_t *ns, int n, ssa_edge_t se_src,
+                                MIR_reg_t src_reg) {
+  int i, j, def_op;
+  size_t op;
+  bb_insn_t def;
+  MIR_reg_t reg;
+
+  for (i = 0; i < n; i++) {
+    for (op = 1; op < ns[i]->nops; op++) {
+      if (ns[i]->ops[op].mode != MIR_OP_VAR) continue;
+      reg = ns[i]->ops[op].u.var;
+      def = NULL;
+      def_op = 0;
+      for (j = i - 1; j >= 0; j--) {
+        if (ns[j]->ops[0].mode == MIR_OP_VAR && ns[j]->ops[0].u.var == reg) {
+          def = ns[j]->data;
+          def_op = 0;
+          break;
+        }
+      }
+      if (def == NULL && se_src != NULL && reg == src_reg) {
+        def = se_src->def;
+        def_op = se_src->def_op_num;
+      }
+      gen_assert (def != NULL);
+      ns[i]->ops[op].data = NULL;
+      add_ssa_edge (gen_ctx, def, def_op, ns[i]->data, (int) op);
+    }
+  }
+}
+
+/* 64-bit const div: UDIV/DIV via umulh magic.  Kills VdbeExec (pOp-aOp)/24 idiv. */
+static MIR_insn_t transform_div64_imm (gen_ctx_t gen_ctx, MIR_insn_t insn) {
+  MIR_context_t ctx = gen_ctx->ctx;
+  MIR_insn_t new_insns[48];
+  MIR_op_t src_op, dest_op, n_op, mag_op, q_op, t_op, sh_op, sign_op, x_op;
+  ssa_edge_t se_src;
+  int64_t cs;
+  uint64_t du, magic;
+  int n, i, signed_p, dneg, post, add_p;
+
+  if (insn->code != MIR_UDIV && insn->code != MIR_DIV) return insn;
+  if (insn->ops[0].mode != MIR_OP_VAR || insn->ops[1].mode != MIR_OP_VAR
+      || insn->ops[2].mode != MIR_OP_VAR)
+    return insn;
+  se_src = insn->ops[1].data;
+  if (se_src == NULL) return insn;
+  signed_p = insn->code == MIR_DIV;
+  dneg = 0;
+  if (signed_p) {
+    if (!mov_int_op (insn->ops[2].data, &cs)) return insn;
+    if (cs == 0 || cs == 1 || cs == -1 || cs == INT64_MIN) return insn;
+    if (cs < 0) {
+      dneg = 1;
+      cs = -cs;
+    }
+    du = (uint64_t) cs;
+  } else {
+    MIR_op_t *op;
+    if (insn->ops[2].data == NULL || se_src == NULL) return insn;
+    if (((ssa_edge_t) insn->ops[2].data)->def->insn->code != MIR_MOV) return insn;
+    op = &((ssa_edge_t) insn->ops[2].data)->def->insn->ops[1];
+    if (op->mode != MIR_OP_INT && op->mode != MIR_OP_UINT) return insn;
+    du = op->u.u;
+    if (du <= 1) return insn;
+  }
+  if ((du & (du - 1)) == 0) return insn; /* power of two: transform_mul_div */
+  if (!udiv64_params (du, &magic, &post, &add_p)) return insn;
+  src_op = insn->ops[1];
+  src_op.data = NULL;
+  dest_op = insn->ops[0];
+  n = 0;
+  n_op = src_op;
+  if (signed_p) {
+    /* sign=n>>63; abs=(n^sign)-sign */
+    t_op = gen_temp_i64 (gen_ctx);
+    sign_op = gen_temp_i64 (gen_ctx);
+    x_op = gen_temp_i64 (gen_ctx);
+    n_op = gen_temp_i64 (gen_ctx);
+    new_insns[n++] = MIR_new_insn (ctx, MIR_MOV, t_op, MIR_new_int_op (ctx, 63));
+    new_insns[n++] = MIR_new_insn (ctx, MIR_RSH, sign_op, src_op, t_op);
+    new_insns[n++] = MIR_new_insn (ctx, MIR_XOR, x_op, src_op, sign_op);
+    new_insns[n++] = MIR_new_insn (ctx, MIR_SUB, n_op, x_op, sign_op);
+  }
+  mag_op = gen_temp_i64 (gen_ctx);
+  new_insns[n++] = MIR_new_insn (ctx, MIR_MOV, mag_op, MIR_new_uint_op (ctx, magic));
+  if (!signed_p && !add_p && post == 0)
+    q_op = dest_op;
+  else
+    q_op = gen_temp_i64 (gen_ctx);
+  n = emit_umulh (gen_ctx, new_insns, n, q_op, n_op, mag_op);
+  if (add_p) {
+    MIR_op_t diff = gen_temp_i64 (gen_ctx), one = gen_temp_i64 (gen_ctx);
+    MIR_op_t half = gen_temp_i64 (gen_ctx), sum = gen_temp_i64 (gen_ctx);
+
+    new_insns[n++] = MIR_new_insn (ctx, MIR_SUB, diff, n_op, q_op);
+    new_insns[n++] = MIR_new_insn (ctx, MIR_MOV, one, MIR_new_int_op (ctx, 1));
+    new_insns[n++] = MIR_new_insn (ctx, MIR_URSH, half, diff, one);
+    if (!signed_p && post <= 1)
+      sum = dest_op;
+    else
+      sum = gen_temp_i64 (gen_ctx);
+    new_insns[n++] = MIR_new_insn (ctx, MIR_ADD, sum, half, q_op);
+    if (post > 1) {
+      sh_op = gen_temp_i64 (gen_ctx);
+      new_insns[n++] = MIR_new_insn (ctx, MIR_MOV, sh_op, MIR_new_int_op (ctx, post - 1));
+      if (!signed_p)
+        new_insns[n++] = MIR_new_insn (ctx, MIR_URSH, dest_op, sum, sh_op);
+      else {
+        q_op = gen_temp_i64 (gen_ctx);
+        new_insns[n++] = MIR_new_insn (ctx, MIR_URSH, q_op, sum, sh_op);
+      }
+    } else if (signed_p) {
+      q_op = sum;
+    }
+  } else if (post > 0) {
+    sh_op = gen_temp_i64 (gen_ctx);
+    new_insns[n++] = MIR_new_insn (ctx, MIR_MOV, sh_op, MIR_new_int_op (ctx, post));
+    if (!signed_p)
+      new_insns[n++] = MIR_new_insn (ctx, MIR_URSH, dest_op, q_op, sh_op);
+    else {
+      MIR_op_t q2 = gen_temp_i64 (gen_ctx);
+
+      new_insns[n++] = MIR_new_insn (ctx, MIR_URSH, q2, q_op, sh_op);
+      q_op = q2;
+    }
+  }
+  if (signed_p) {
+    MIR_op_t qx = gen_temp_i64 (gen_ctx);
+
+    new_insns[n++] = MIR_new_insn (ctx, MIR_XOR, qx, q_op, sign_op);
+    if (dneg)
+      new_insns[n++] = MIR_new_insn (ctx, MIR_SUB, dest_op, sign_op, qx);
+    else
+      new_insns[n++] = MIR_new_insn (ctx, MIR_SUB, dest_op, qx, sign_op);
+  }
+  gen_assert (n <= 48);
+  for (i = 0; i < n; i++) {
+    if (new_insns[i]->nops > 1) new_insns[i]->ops[1].data = NULL;
+    if (new_insns[i]->nops > 2) new_insns[i]->ops[2].data = NULL;
+    gen_add_insn_before (gen_ctx, insn, new_insns[i]);
+  }
+  wire_new_insns_ssa (gen_ctx, new_insns, n, se_src, src_op.u.var);
+  redirect_def (gen_ctx, insn, new_insns[n - 1], FALSE);
+  DEBUG (2, {
+    for (i = 0; i < n; i++) {
+      fprintf (debug_file, i == 0 ? "      adding " : "        and ");
+      print_bb_insn (gen_ctx, new_insns[i]->data, TRUE);
+    }
+    fprintf (debug_file, "        and deleting ");
+    print_bb_insn (gen_ctx, insn->data, TRUE);
+  });
+  ssa_delete_insn (gen_ctx, insn);
+  return new_insns[n - 1];
+}
+
 static int get_ext_params (MIR_insn_code_t code, int *sign_p) {
   *sign_p = code == MIR_EXT8 || code == MIR_EXT16 || code == MIR_EXT32;
   switch (code) {
@@ -3730,6 +4168,105 @@ static int cmp_res64_p (MIR_insn_code_t cmp_code) {
 #undef REP_SEP
   default: return FALSE;
   }
+}
+
+static int insn_code_low32_p (MIR_insn_code_t code) {
+  switch (code) {
+  case MIR_ADDS:
+  case MIR_SUBS:
+  case MIR_MULS:
+  case MIR_DIVS:
+  case MIR_UDIVS:
+  case MIR_MODS:
+  case MIR_UMODS:
+  case MIR_ANDS:
+  case MIR_ORS:
+  case MIR_XORS:
+  case MIR_LSHS:
+  case MIR_RSHS:
+  case MIR_URSHS:
+  case MIR_NEGS:
+  case MIR_EQS:
+  case MIR_NES:
+  case MIR_LTS:
+  case MIR_LES:
+  case MIR_GTS:
+  case MIR_GES:
+  case MIR_ULTS:
+  case MIR_ULES:
+  case MIR_UGTS:
+  case MIR_UGES:
+  case MIR_ADDOS:
+  case MIR_SUBOS:
+  case MIR_MULOS:
+  case MIR_UMULOS:
+  case MIR_BTS:
+  case MIR_BFS:
+  case MIR_BEQS:
+  case MIR_BNES:
+  case MIR_BLTS:
+  case MIR_BLES:
+  case MIR_BGTS:
+  case MIR_BGES:
+  case MIR_UBLTS:
+  case MIR_UBLES:
+  case MIR_UBGTS:
+  case MIR_UBGES:
+  case MIR_EXT8:
+  case MIR_EXT16:
+  case MIR_EXT32:
+  case MIR_UEXT8:
+  case MIR_UEXT16:
+  case MIR_UEXT32: return TRUE;
+  default: return FALSE;
+  }
+}
+
+static int insn_use_low32_p (MIR_insn_t insn, int op_num) {
+  MIR_type_t t;
+
+  if (op_num < 0 || (size_t) op_num >= insn->nops) return FALSE;
+  if (insn->ops[op_num].mode == MIR_OP_VAR_MEM) return FALSE;
+  if (insn_code_low32_p (insn->code)) return TRUE;
+  if (move_code_p (insn->code) && insn->ops[0].mode == MIR_OP_VAR_MEM) {
+    t = insn->ops[0].u.var_mem.type;
+    return t == MIR_T_I8 || t == MIR_T_U8 || t == MIR_T_I16 || t == MIR_T_U16 || t == MIR_T_I32
+           || t == MIR_T_U32;
+  }
+  return FALSE;
+}
+
+static int all_uses_low32_p (ssa_edge_t list) {
+  ssa_edge_t se;
+
+  if (list == NULL) return FALSE;
+  for (se = list; se != NULL; se = se->next_use)
+    if (!insn_use_low32_p (se->use->insn, se->use_op_num)) return FALSE;
+  return TRUE;
+}
+
+/* Cheap non-negativity for EXT32→UEXT32 (x86 movl vs movslq). */
+static int known_nonneg_p (ssa_edge_t se) {
+  MIR_insn_t def;
+  int64_t c;
+  int hops = 0;
+
+  while (se != NULL && hops++ < 8) {
+    def = se->def->insn;
+    if (move_p (def)) {
+      se = def->ops[1].data;
+      continue;
+    }
+    if (def->code == MIR_MOV && mov_int_op (se, &c)) return c >= 0;
+    if (def->code == MIR_UEXT8 || def->code == MIR_UEXT16 || def->code == MIR_UEXT32) return TRUE;
+    if (cmp_res64_p (def->code)) return TRUE;
+    if (def->code == MIR_URSH || def->code == MIR_URSHS) return TRUE;
+    if ((def->code == MIR_AND || def->code == MIR_ANDS) && mov_int_op (def->ops[2].data, &c)
+        && (c & (int64_t) 0xffffffff80000000LL) == 0)
+      return TRUE;
+    return FALSE;
+  }
+  return FALSE;
 }
 
 static void copy_prop (gen_ctx_t gen_ctx) {
@@ -3810,6 +4347,9 @@ static void copy_prop (gen_ctx_t gen_ctx) {
       }
       insn = transform_mul_div (gen_ctx, insn);
       insn = transform_mul_imm (gen_ctx, insn);
+      insn = transform_ident_imm (gen_ctx, insn);
+      insn = transform_div_imm (gen_ctx, insn);
+      insn = transform_div64_imm (gen_ctx, insn);
       bb_insn = insn->data;
       w = get_ext_params (insn->code, &sign_p);
       if (w == 0 || insn->ops[1].mode != MIR_OP_VAR) continue;
@@ -3823,6 +4363,24 @@ static void copy_prop (gen_ctx_t gen_ctx) {
         });
         insn->code = MIR_MOV;
         next_bb_insn = bb_insn; /* process the new move */
+        continue;
+      }
+      if (w == 32 && all_uses_low32_p (insn->ops[0].data)) {
+        DEBUG (2, {
+          fprintf (debug_file, "    Drop ext32 of insn %lu (low32 uses only)\n",
+                   (unsigned long) bb_insn->index);
+        });
+        insn = replace_bin_with_mov (gen_ctx, insn, 1);
+        bb_insn = insn->data;
+        continue;
+      }
+      if (w == 32 && sign_p && known_nonneg_p (se)) {
+        DEBUG (2, {
+          fprintf (debug_file, "    Change ext32 of insn %lu to uext32 (nonneg)\n",
+                   (unsigned long) bb_insn->index);
+        });
+        insn->code = MIR_UEXT32;
+        next_bb_insn = bb_insn;
         continue;
       }
       w2 = get_ext_params (def_insn->code, &sign2_p);
@@ -3996,6 +4554,89 @@ static int may_mem_alias_p (gen_ctx_t gen_ctx, const MIR_op_t *mem1, const MIR_o
                       mem1->u.var_mem.nonalias, mem2->u.var_mem.nonalias);
 }
 
+/* Walk address SSA through copies and ±const to a MUST_ALLOCA / ALLOCA def.
+   Used before GVN has finished setting alloca_flag on ADD of alloca. */
+static int ssa_addr_must_alloca_p (ssa_edge_t se) {
+  MIR_insn_t di;
+  int64_t dummy;
+  int hops;
+
+  for (hops = 0; se != NULL && hops < 64; hops++) {
+    if (se->def->alloca_flag & MUST_ALLOCA) return TRUE;
+    di = se->def->insn;
+    if (di->code == MIR_ALLOCA) return TRUE;
+    if (move_p (di)) {
+      se = di->ops[1].data;
+      continue;
+    }
+    if ((di->code == MIR_ADD || di->code == MIR_ADDS || di->code == MIR_SUB || di->code == MIR_SUBS)
+        && di->nops >= 3 && mov_int_op (di->ops[2].data, &dummy)) {
+      se = di->ops[1].data;
+      continue;
+    }
+    return FALSE;
+  }
+  return FALSE;
+}
+
+static int alloca_arg_p (gen_ctx_t gen_ctx MIR_UNUSED, MIR_insn_t call_insn) {
+  MIR_proto_t proto;
+  ssa_edge_t se;
+
+  gen_assert (MIR_call_code_p (call_insn->code) && call_insn->ops[0].mode == MIR_OP_REF
+              && call_insn->ops[0].u.ref->item_type == MIR_proto_item);
+  proto = call_insn->ops[0].u.ref->u.proto;
+  for (size_t i = proto->nres + 1; i < call_insn->nops; i++) {
+    if (call_insn->ops[i].mode != MIR_OP_VAR && call_insn->ops[i].mode != MIR_OP_VAR_MEM) continue;
+    if ((se = call_insn->ops[i].data) == NULL) continue;
+    if ((se->def->alloca_flag & MUST_ALLOCA) || (se->def->alloca_flag & MAY_ALLOCA)
+        || ssa_addr_must_alloca_p (se))
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static MIR_op_t *insn_mem_op (MIR_insn_t insn) {
+  if (insn->ops[0].mode == MIR_OP_VAR_MEM) return &insn->ops[0];
+  if (insn->nops > 1 && insn->ops[1].mode == MIR_OP_VAR_MEM) return &insn->ops[1];
+  return NULL;
+}
+
+/* Calls clobber heap; keep MUST_ALLOCA unless it escaped or is an argument. */
+static void clobber_mem_av_for_call (gen_ctx_t gen_ctx, bitmap_t mem_av, MIR_insn_t call_insn) {
+  size_t nel;
+  bitmap_iterator_t bi;
+  MIR_op_t *mem_ref;
+
+  if (full_escape_p || alloca_arg_p (gen_ctx, call_insn)) {
+    bitmap_clear (mem_av);
+    return;
+  }
+  FOREACH_BITMAP_BIT (bi, mem_av, nel) {
+    mem_ref = insn_mem_op (VARR_GET (mem_expr_t, mem_exprs, nel)->insn);
+    if (mem_ref == NULL || !ssa_addr_must_alloca_p (mem_ref->data)) bitmap_clear_bit_p (mem_av, nel);
+  }
+}
+
+static void compute_full_escape (gen_ctx_t gen_ctx) {
+  full_escape_p = FALSE;
+  for (bb_t bb = DLIST_HEAD (bb_t, curr_cfg->bbs); bb != NULL; bb = DLIST_NEXT (bb_t, bb)) {
+    for (bb_insn_t bb_insn = DLIST_HEAD (bb_insn_t, bb->bb_insns); bb_insn != NULL;
+         bb_insn = DLIST_NEXT (bb_insn_t, bb_insn)) {
+      MIR_insn_t insn = bb_insn->insn;
+      ssa_edge_t se;
+
+      if (!move_code_p (insn->code) || insn->ops[0].mode != MIR_OP_VAR_MEM) continue;
+      if (insn->ops[1].mode != MIR_OP_VAR) continue;
+      if ((se = insn->ops[1].data) == NULL) continue;
+      if ((se->def->alloca_flag & (MAY_ALLOCA | MUST_ALLOCA)) || ssa_addr_must_alloca_p (se)) {
+        full_escape_p = TRUE;
+        return;
+      }
+    }
+  }
+}
+
 static void mem_av_con_func_0 (bb_t bb) { bitmap_clear (bb->mem_av_in); }
 
 static int mem_av_con_func_n (gen_ctx_t gen_ctx, bb_t bb) {
@@ -4020,11 +4661,14 @@ static int mem_av_trans_func (gen_ctx_t gen_ctx, bb_t bb) {
 
   bitmap_copy (prev_mem_av_out, bb->mem_av_out);
   bitmap_copy (bb->mem_av_out, bb->gen);
-  if (!bb->call_p) {
+  /* A call still kills heap; MUST_ALLOCA from in survives unless the call
+     took an alloca arg, stored alloca, or is an atomic. */
+  if (!bb->call_p || !bb->call_alloca_p) {
     FOREACH_BITMAP_BIT (bi, bb->mem_av_in, nel) {
       alias_p = FALSE;
       insn = VARR_GET (mem_expr_t, mem_exprs, nel)->insn;
       mem_ref = insn->ops[0].mode == MIR_OP_VAR_MEM ? &insn->ops[0] : &insn->ops[1];
+      if (bb->call_p && !ssa_addr_must_alloca_p (mem_ref->data)) continue;
       FOREACH_BITMAP_BIT (bi2, bb->gen, nel2) { /* consider only stores */
         mem_insn = VARR_GET (mem_expr_t, mem_exprs, nel2)->insn;
         if (mem_insn->ops[0].mode == MIR_OP_VAR_MEM
@@ -4068,14 +4712,25 @@ static void calculate_memory_availability (gen_ctx_t gen_ctx) {
   for (bb_t bb = DLIST_HEAD (bb_t, curr_cfg->bbs); bb != NULL; bb = DLIST_NEXT (bb_t, bb)) {
     DEBUG (2, { fprintf (debug_file, "  BB%lu:\n", (unsigned long) bb->index); });
     bitmap_clear (bb->gen);
+    bb->call_alloca_p = FALSE;
     for (bb_insn_t bb_insn = DLIST_HEAD (bb_insn_t, bb->bb_insns); bb_insn != NULL;
          bb_insn = DLIST_NEXT (bb_insn_t, bb_insn)) {
       MIR_insn_t insn = bb_insn->insn;
       mem_expr_t e;
       size_t mem_num;
 
-      if (MIR_call_code_p (insn->code) || MIR_atomic_code_p (insn->code)) { /* ??? improving */
+      if (MIR_atomic_code_p (insn->code)) {
         bitmap_clear (bb->gen);
+        bb->call_alloca_p = TRUE;
+        continue;
+      }
+      if (MIR_call_code_p (insn->code)) {
+        if (full_escape_p || alloca_arg_p (gen_ctx, insn)) {
+          bitmap_clear (bb->gen);
+          bb->call_alloca_p = TRUE;
+        } else {
+          clobber_mem_av_for_call (gen_ctx, bb->gen, insn);
+        }
         continue;
       }
       if (!move_code_p (insn->code)) continue;
@@ -4893,7 +5548,6 @@ static void gvn_modify (gen_ctx_t gen_ctx) {
   bitmap_t curr_available_mem = temp_bitmap, removed_mem = temp_bitmap3;
   MIR_func_t func = curr_func_item->u.func;
 
-  full_escape_p = FALSE;
   VARR_TRUNC (mem_attr_t, mem_attrs, 0);
   bitmap_clear (removed_mem);
   for (size_t i = 0; i < VARR_LENGTH (bb_t, worklist); i++)
@@ -4942,8 +5596,10 @@ static void gvn_modify (gen_ctx_t gen_ctx) {
         print_bb_insn_value (gen_ctx, bb_insn);
         continue;
       }
-      if (MIR_call_code_p (insn->code) || MIR_atomic_code_p (insn->code))
+      if (MIR_atomic_code_p (insn->code))
         bitmap_clear (curr_available_mem);
+      else if (MIR_call_code_p (insn->code))
+        clobber_mem_av_for_call (gen_ctx, curr_available_mem, insn);
       if (!gvn_insn_p (insn)) continue;
       const_p = FALSE;
       switch (insn->code) {
@@ -5478,6 +6134,7 @@ static void gvn_modify (gen_ctx_t gen_ctx) {
 }
 
 static void gvn (gen_ctx_t gen_ctx) {
+  compute_full_escape (gen_ctx);
   calculate_memory_availability (gen_ctx);
   calculate_dominators (gen_ctx);
   VARR_TRUNC (bb_t, worklist, 0);
@@ -5549,21 +6206,6 @@ static int mem_live_con_func_n (gen_ctx_t gen_ctx MIR_UNUSED, bb_t bb) {
 static int mem_live_trans_func (gen_ctx_t gen_ctx MIR_UNUSED, bb_t bb) {
   return bitmap_ior_and_compl (bb->mem_live_in, bb->mem_live_gen, bb->mem_live_out,
                                bb->mem_live_kill);
-}
-
-static int alloca_arg_p (gen_ctx_t gen_ctx MIR_UNUSED, MIR_insn_t call_insn) {
-  MIR_proto_t proto;
-  ssa_edge_t se;
-
-  gen_assert (MIR_call_code_p (call_insn->code) && call_insn->ops[0].mode == MIR_OP_REF
-              && call_insn->ops[0].u.ref->item_type == MIR_proto_item);
-  proto = call_insn->ops[0].u.ref->u.proto;
-  for (size_t i = proto->nres + 1; i < call_insn->nops; i++) {
-    if (call_insn->ops[i].mode != MIR_OP_VAR && call_insn->ops[i].mode != MIR_OP_VAR_MEM) continue;
-    if ((se = call_insn->ops[i].data) == NULL) continue;
-    if ((se->def->alloca_flag & MUST_ALLOCA) || (se->def->alloca_flag & MAY_ALLOCA)) return TRUE;
-  }
-  return FALSE;
 }
 
 static void update_call_mem_live (gen_ctx_t gen_ctx, bitmap_t mem_live, MIR_insn_t call_insn) {
