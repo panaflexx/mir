@@ -2620,6 +2620,50 @@ static void emit_tls_addr_native (gen_ctx_t gen_ctx, MIR_insn_t insn) {
 #endif
 }
 
+#if !MIR_NO_DBINFO
+/* PC offset -> source line (MIR_dbinfo line_map, as in mir-gen-x86_64.c):
+   one entry where the line changes, for stack traces and AOT .debug_line. */
+static void record_line_map (gen_ctx_t gen_ctx, MIR_insn_t insn, size_t pc) {
+  MIR_func_t func = curr_func_item->u.func;
+  MIR_line_map_t *lm;
+  MIR_line_map_entry_t *e;
+  if (insn->source_line == 0 || insn->source_file_id == 0) return;
+  if (func->dbinfo == NULL) {
+    func->dbinfo = malloc (sizeof (MIR_dbinfo_t));
+    func->dbinfo->num_vars = 0;
+    func->dbinfo->vars = NULL;
+    func->dbinfo->line_map = NULL;
+  }
+  if (func->dbinfo->line_map == NULL) {
+    func->dbinfo->line_map = malloc (sizeof (MIR_line_map_t));
+    func->dbinfo->line_map->num_entries = 0;
+    func->dbinfo->line_map->entries = NULL;
+  }
+  lm = func->dbinfo->line_map;
+  if (lm->num_entries > 0) {
+    e = &lm->entries[lm->num_entries - 1];
+    if (e->source_line == insn->source_line && e->source_file_id == insn->source_file_id) return;
+    if (e->pc_offset == (uint32_t) pc) { /* nothing emitted for the previous line */
+      e->source_line = insn->source_line;
+      e->source_col = insn->source_col;
+      e->source_file_id = insn->source_file_id;
+      return;
+    }
+  }
+  /* Capacity is 16, 32, 64, ...: grow when the count reaches it.  A map
+     emptied for re-translation keeps its buffer (count 0 < capacity). */
+  if (lm->num_entries == 0 ? lm->entries == NULL
+                           : lm->num_entries >= 16 && (lm->num_entries & (lm->num_entries - 1)) == 0)
+    lm->entries = realloc (lm->entries, (lm->num_entries ? 2 * lm->num_entries : 16)
+                                          * sizeof (MIR_line_map_entry_t));
+  e = &lm->entries[lm->num_entries++];
+  e->pc_offset = (uint32_t) pc;
+  e->source_line = insn->source_line;
+  e->source_col = insn->source_col;
+  e->source_file_id = insn->source_file_id;
+}
+#endif
+
 static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
   MIR_context_t ctx = gen_ctx->ctx;
   size_t i;
@@ -2631,11 +2675,21 @@ static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
   VARR_TRUNC (label_ref_t, label_refs, 0);
   VARR_TRUNC (uint64_t, abs_address_locs, 0);
   VARR_TRUNC (MIR_code_reloc_t, obj_relocs, 0);
+#if !MIR_NO_DBINFO
+  {
+    MIR_func_t func = curr_func_item->u.func;
+    if (func->dbinfo != NULL && func->dbinfo->line_map != NULL)
+      func->dbinfo->line_map->num_entries = 0; /* re-translation starts over */
+  }
+#endif
   for (insn = DLIST_HEAD (MIR_insn_t, curr_func_item->u.func->insns); insn != NULL;
        insn = DLIST_NEXT (MIR_insn_t, insn)) {
     if (insn->code == MIR_LABEL) {
       set_label_disp (gen_ctx, insn, VARR_LENGTH (uint8_t, result_code));
     } else if (insn->code != MIR_USE) {
+#if !MIR_NO_DBINFO
+      record_line_map (gen_ctx, insn, VARR_LENGTH (uint8_t, result_code));
+#endif
       if (tls_native_mov_p (gen_ctx, insn)) {
         emit_tls_addr_native (gen_ctx, insn);
         continue;
