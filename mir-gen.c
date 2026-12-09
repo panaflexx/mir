@@ -4618,6 +4618,31 @@ static void clobber_mem_av_for_call (gen_ctx_t gen_ctx, bitmap_t mem_av, MIR_ins
   }
 }
 
+/* True for a call of setjmp / _setjmp / sigsetjmp / __sigsetjmp.  Such a call
+   returns a second time (from longjmp) with the frame's memory as the try body
+   left it, which the CFG doesn't show: a value forwarded from an unescaped
+   alloca across it would come back stale. */
+static int setjmp_call_p (gen_ctx_t gen_ctx, MIR_insn_t insn) {
+  MIR_op_t *op;
+  MIR_item_t item = NULL;
+  const char *name;
+  ssa_edge_t se;
+
+  if (!MIR_call_code_p (insn->code) || insn->nops < 2) return FALSE;
+  op = &insn->ops[1];
+  if (op->mode == MIR_OP_REF) {
+    item = op->u.ref;
+  } else if (op->mode == MIR_OP_VAR && (se = op->data) != NULL && se->def != NULL
+             && move_code_p (se->def->insn->code) && se->def->insn->ops[1].mode == MIR_OP_REF) {
+    item = se->def->insn->ops[1].u.ref;
+  }
+  if (item == NULL) return FALSE;
+  name = MIR_item_name (gen_ctx->ctx, item);
+  if (name == NULL) return FALSE;
+  while (*name == '_') name++;
+  return strcmp (name, "setjmp") == 0 || strcmp (name, "sigsetjmp") == 0;
+}
+
 static void compute_full_escape (gen_ctx_t gen_ctx) {
   full_escape_p = FALSE;
   for (bb_t bb = DLIST_HEAD (bb_t, curr_cfg->bbs); bb != NULL; bb = DLIST_NEXT (bb_t, bb)) {
@@ -4625,6 +4650,11 @@ static void compute_full_escape (gen_ctx_t gen_ctx) {
          bb_insn = DLIST_NEXT (bb_insn_t, bb_insn)) {
       MIR_insn_t insn = bb_insn->insn;
       ssa_edge_t se;
+
+      if (setjmp_call_p (gen_ctx, insn)) {
+        full_escape_p = TRUE;
+        return;
+      }
 
       if (!move_code_p (insn->code) || insn->ops[0].mode != MIR_OP_VAR_MEM) continue;
       if (insn->ops[1].mode != MIR_OP_VAR) continue;
