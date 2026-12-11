@@ -3273,8 +3273,24 @@ static void finish_ssa (gen_ctx_t gen_ctx) {
 /* Add all copies which are uses of bb_insn to temp_bb_insns2.  Return TRUE if all bb_insn uses
    (skipping moves) are memory address.  Collect insns which bb_insn uses are memory in
    bb_mem_insns. */
+/* Can a memory access of TYPE through the address of a register of REG_TYPE
+   become an access of the register itself?  The rewrite replaces m[a] with
+   the register (an extension for a narrower integer), so the access must be
+   at the register's start, and of the register's class: an integer register
+   read or written as an integer, a float register only as its own type.
+   Otherwise (a float read through a uint32_t *, as in libvorbis' unitnorm)
+   the result is an integer insn on a float register, which no target can
+   encode, so the variable stays in memory.  */
+static int addr_mem_access_ok_p (MIR_type_t reg_type, MIR_op_t *mem_op) {
+  MIR_type_t type = mem_op->u.var_mem.type;
+
+  if (mem_op->u.var_mem.disp != 0 || mem_op->u.var_mem.index != MIR_NON_VAR) return FALSE;
+  if (reg_type == MIR_T_F || reg_type == MIR_T_D || reg_type == MIR_T_LD) return type == reg_type;
+  return MIR_int_type_p (type) || type == MIR_T_P;
+}
+
 static int collect_addr_uses (gen_ctx_t gen_ctx, bb_insn_t bb_insn,
-                              VARR (bb_insn_t) * bb_mem_insns) {
+                              VARR (bb_insn_t) * bb_mem_insns, MIR_type_t reg_type) {
   int res = TRUE;
 
   gen_assert (MIR_addr_code_p (bb_insn->insn->code) || move_p (bb_insn->insn));
@@ -3284,7 +3300,8 @@ static int collect_addr_uses (gen_ctx_t gen_ctx, bb_insn_t bb_insn,
          are tracked for elimination; CALL/aggregate ops with VAR_MEM (e.g.
          nested by-value List/Map block moves) mean the addr is not
          eliminable — return FALSE rather than asserting. */
-      if (!move_code_p (se->use->insn->code) || se->use_op_num > 1) {
+      if (!move_code_p (se->use->insn->code) || se->use_op_num > 1
+          || !addr_mem_access_ok_p (reg_type, &se->use->insn->ops[se->use_op_num])) {
         res = FALSE;
         continue;
       }
@@ -3305,14 +3322,18 @@ static int collect_addr_uses (gen_ctx_t gen_ctx, bb_insn_t bb_insn,
 static int addr_eliminable_p (gen_ctx_t gen_ctx, bb_insn_t bb_insn,
                               VARR (bb_insn_t) * bb_mem_insns) {
   int res = TRUE;
+  MIR_reg_t var = bb_insn->insn->ops[1].u.var;
+  MIR_type_t reg_type
+    = var <= MAX_HARD_REG ? MIR_T_I64
+                          : MIR_reg_type (gen_ctx->ctx, var - MAX_HARD_REG, curr_func_item->u.func);
 
   bitmap_clear (temp_bitmap2);
   VARR_TRUNC (bb_insn_t, temp_bb_insns2, 0);
   if (bb_mem_insns != NULL) VARR_TRUNC (bb_insn_t, bb_mem_insns, 0);
-  if (!collect_addr_uses (gen_ctx, bb_insn, bb_mem_insns)) res = FALSE;
+  if (!collect_addr_uses (gen_ctx, bb_insn, bb_mem_insns, reg_type)) res = FALSE;
   while (VARR_LENGTH (bb_insn_t, temp_bb_insns2) != 0) {
     bb_insn_t copy_bb_insn = VARR_POP (bb_insn_t, temp_bb_insns2);
-    if (!collect_addr_uses (gen_ctx, copy_bb_insn, bb_mem_insns)) res = FALSE;
+    if (!collect_addr_uses (gen_ctx, copy_bb_insn, bb_mem_insns, reg_type)) res = FALSE;
   }
   return res;
 }
@@ -4581,6 +4602,12 @@ static int ssa_addr_must_alloca_p (ssa_edge_t se) {
     if ((di->code == MIR_ADD || di->code == MIR_ADDS || di->code == MIR_SUB || di->code == MIR_SUBS)
         && di->nops >= 3 && mov_int_op (di->ops[2].data, &dummy)) {
       se = di->ops[1].data;
+      continue;
+    }
+    /* const + addr: the front end emits `mov t, 16; add t, t, fp` for &local */
+    if ((di->code == MIR_ADD || di->code == MIR_ADDS) && di->nops >= 3
+        && mov_int_op (di->ops[1].data, &dummy)) {
+      se = di->ops[2].data;
       continue;
     }
     return FALSE;
