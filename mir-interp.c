@@ -1087,6 +1087,57 @@ static code_t call_insn_execute (MIR_context_t ctx, code_t pc, MIR_val_t *bp, co
   return pc;
 }
 
+/* setjmp called from interpreted code.  It is called right here in eval,
+   so the jmp_buf captures this live frame.  After a longjmp, though, eval's
+   locals such as pc hold whatever they held at the longjmp, so the call's pc
+   is kept in memory: a per-frame table (bp[-2]) with one slot per jmp_buf.
+   One slot for the whole frame is not enough: with two setjmps in one
+   function (a try nested in a try) a longjmp to the outer buffer resumed at
+   the inner call.  Each slot calls setjmp from its own C call site, so the
+   site a longjmp returns to says which slot -- and so which pc -- it is. */
+#define INTERP_SJ_SLOTS 16
+struct interp_sj_rec {
+  void *buf;
+  code_t pc;
+};
+#define INTERP_SJ_SITE(k)                       \
+  case k:                                       \
+    sj_res = (*func_addr) (sj_buf);             \
+    if (sj_res != 0) sj_k = k;                  \
+    break;
+#define INTERP_SETJMP_CALL()                                                                   \
+  do {                                                                                         \
+    int sj_res = 0, sj_k;                                                                      \
+    MIR_item_t sj_proto = get_a (ops + 3);                                                     \
+    void *sj_buf = *get_aop (bp, ops + sj_proto->u.proto->nres + 5);                           \
+    struct interp_sj_rec *sj_recs = bp[-2].a;                                                  \
+    if (sj_recs == NULL) {                                                                     \
+      sj_recs = alloca (sizeof (struct interp_sj_rec) * INTERP_SJ_SLOTS);                      \
+      memset (sj_recs, 0, sizeof (struct interp_sj_rec) * INTERP_SJ_SLOTS);                    \
+      bp[-2].a = sj_recs;                                                                      \
+    }                                                                                          \
+    for (sj_k = 0; sj_k < INTERP_SJ_SLOTS && sj_recs[sj_k].buf != NULL                         \
+                   && sj_recs[sj_k].buf != sj_buf;                                             \
+         sj_k++)                                                                               \
+      ;                                                                                        \
+    if (sj_k >= INTERP_SJ_SLOTS)                                                               \
+      (*MIR_get_error_func (ctx)) (MIR_invalid_insn_error,                                     \
+                                   "too many setjmp buffers in one interpreted function");     \
+    sj_recs[sj_k].buf = sj_buf;                                                                \
+    sj_recs[sj_k].pc = pc;                                                                     \
+    switch (sj_k) {                                                                            \
+      INTERP_SJ_SITE (0) INTERP_SJ_SITE (1) INTERP_SJ_SITE (2) INTERP_SJ_SITE (3)              \
+      INTERP_SJ_SITE (4) INTERP_SJ_SITE (5) INTERP_SJ_SITE (6) INTERP_SJ_SITE (7)              \
+      INTERP_SJ_SITE (8) INTERP_SJ_SITE (9) INTERP_SJ_SITE (10) INTERP_SJ_SITE (11)            \
+      INTERP_SJ_SITE (12) INTERP_SJ_SITE (13) INTERP_SJ_SITE (14) INTERP_SJ_SITE (15)          \
+    default: mir_assert (FALSE);                                                               \
+    }                                                                                          \
+    sj_recs = bp[-2].a; /* bp never changes in eval: valid after a longjmp */                 \
+    ops = pc = sj_recs[sj_k].pc;                                                               \
+    bp[get_i (ops + 5)].i = sj_res;                                                            \
+    pc += get_i (ops) + 3; /* nops itself, the call insn, add ff interface address */          \
+  } while (0)
+
 static int64_t addr_offset8, addr_offset16, addr_offset32;
 
 static void OPTIMIZE eval (MIR_context_t ctx, func_desc_t func_desc, MIR_val_t *bp,
@@ -1692,16 +1743,7 @@ common_addr:;
       pc = call_insn_execute (ctx, pc, bp, ops, FALSE);
       if (_mir_interp_call_depth_hook) _mir_interp_call_depth_hook (-1, _mir_interp_call_depth_user);
     } else {
-      int res;
-      int64_t nops = get_i (ops); /* #args w/o nop, insn, and ff interface address */
-      MIR_item_t proto_item = get_a (ops + 3);
-      size_t start = proto_item->u.proto->nres + 5;
-      bp[-2].a = pc;
-      res = (*func_addr) (*get_aop (bp, ops + start));
-      ops = pc = bp[-2].a;
-      nops = get_i (ops);
-      bp[get_i (ops + 5)].i = res;
-      pc += nops + 3; /* nops itself, the call insn, add ff interface address */
+      INTERP_SETJMP_CALL ();
     }
     END_INSN;
   }
@@ -1713,16 +1755,7 @@ common_addr:;
       pc = call_insn_execute (ctx, pc, bp, ops, TRUE);
       if (_mir_interp_call_depth_hook) _mir_interp_call_depth_hook (-1, _mir_interp_call_depth_user);
     } else {
-      int res;
-      int64_t nops = get_i (ops); /* #args w/o nop, insn, and ff interface address */
-      MIR_item_t proto_item = get_a (ops + 3);
-      size_t start = proto_item->u.proto->nres + 5;
-      bp[-2].a = pc;
-      res = (*func_addr) (*get_aop (bp, ops + start));
-      ops = pc = bp[-2].a;
-      nops = get_i (ops);
-      bp[get_i (ops + 5)].i = res;
-      pc += nops + 3; /* nops itself, the call insn, add ff interface address */
+      INTERP_SETJMP_CALL ();
     }
     END_INSN;
   }
@@ -2221,7 +2254,8 @@ static void interp_arr_varg (MIR_context_t ctx, MIR_item_t func_item, MIR_val_t 
   mir_assert (func_item->item_type == MIR_func_item);
   func_desc = ensure_icode (ctx, func_item);
   bp = alloca ((func_desc->nregs + 2) * sizeof (MIR_val_t));
-  bp++; /* reserved for setjmp/longjmp */
+  bp[0].a = NULL; /* setjmp table (INTERP_SETJMP_CALL), made on first use */
+  bp++;
   bp[0].a = va;
   bp++;
   if (func_desc->nregs < nargs + 1) nargs = func_desc->nregs - 1;
@@ -2258,7 +2292,8 @@ void MIR_interp_arr_varg (MIR_context_t ctx, MIR_item_t func_item, MIR_val_t *re
   mir_assert (func_item->item_type == MIR_func_item);
   func_desc = ensure_icode (ctx, func_item);
   bp = alloca ((func_desc->nregs + 2) * sizeof (MIR_val_t));
-  bp++; /* reserved for setjmp/longjmp */
+  bp[0].a = NULL; /* setjmp table (INTERP_SETJMP_CALL), made on first use */
+  bp++;
 #if VA_LIST_IS_ARRAY_P
   bp[0].a = va;
 #else
