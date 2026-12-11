@@ -18,6 +18,34 @@ void MIR_interp_arr (MIR_context_t ctx, MIR_item_t func_item, MIR_val_t *results
 void MIR_set_interp_interface (MIR_context_t ctx, MIR_item_t func_item) {}
 #else
 
+/* Interpreted code may run on several threads at once (a C library or the
+   program itself calls pthread_create).  Everything a call needs lives on
+   that call's stack; the per-context state threads share -- a function's
+   icode, made on its first call, and the ff call interfaces -- is built
+   under interp_lock and published with a release store, so a thread that
+   sees it non-NULL sees it complete.  */
+#ifndef _WIN32
+#include <pthread.h>
+typedef pthread_mutex_t interp_lock_t;
+#define INTERP_LOCK_INIT(l) pthread_mutex_init (&(l), NULL)
+#define INTERP_LOCK_DESTROY(l) pthread_mutex_destroy (&(l))
+#define INTERP_LOCK(l) pthread_mutex_lock (&(l))
+#define INTERP_UNLOCK(l) pthread_mutex_unlock (&(l))
+#else
+typedef int interp_lock_t;
+#define INTERP_LOCK_INIT(l) ((l) = 0)
+#define INTERP_LOCK_DESTROY(l) ((void) (l))
+#define INTERP_LOCK(l) ((void) (l))
+#define INTERP_UNLOCK(l) ((void) (l))
+#endif
+#if defined(__clang__) || defined(__GNUC__)
+#define INTERP_LOAD_PTR(p) __atomic_load_n ((p), __ATOMIC_ACQUIRE)
+#define INTERP_STORE_PTR(p, v) __atomic_store_n ((p), (v), __ATOMIC_RELEASE)
+#else
+#define INTERP_LOAD_PTR(p) (*(p))
+#define INTERP_STORE_PTR(p, v) (*(p) = (v))
+#endif
+
 #ifndef MIR_INTERP_TRACE
 #define MIR_INTERP_TRACE 0
 #endif
@@ -118,18 +146,13 @@ struct interp_ctx {
   MIR_val_t global_regs[MAX_HARD_REG + 1];
   VARR (MIR_val_t) * code_varr;
   VARR (MIR_insn_t) * branches;
-  VARR (MIR_val_t) * arg_vals_varr;
-  MIR_val_t *arg_vals;
+  interp_lock_t interp_lock;
 #if MIR_INTERP_TRACE
   int trace_insn_ident;
 #endif
   void *(*bstart_builtin) (void);
   void (*bend_builtin) (void *);
   void *jret_addr;
-  VARR (MIR_val_t) * call_res_args_varr;
-  MIR_val_t *call_res_args;
-  VARR (_MIR_arg_desc_t) * call_arg_descs_varr;
-  _MIR_arg_desc_t *call_arg_descs;
   HTAB (ff_interface_t) * ff_interface_tab;
 };
 
@@ -141,16 +164,11 @@ static MIR_insn_t _mir_debug_next_line_insn = NULL;
 #define code_varr interp_ctx->code_varr
 #define branches interp_ctx->branches
 #define jret_addr interp_ctx->jret_addr
-#define arg_vals_varr interp_ctx->arg_vals_varr
-#define arg_vals interp_ctx->arg_vals
+#define interp_lock interp_ctx->interp_lock
 #define trace_insn_ident interp_ctx->trace_insn_ident
 #define trace_ident interp_ctx->trace_ident
 #define bstart_builtin interp_ctx->bstart_builtin
 #define bend_builtin interp_ctx->bend_builtin
-#define call_res_args_varr interp_ctx->call_res_args_varr
-#define call_res_args interp_ctx->call_res_args
-#define call_arg_descs_varr interp_ctx->call_arg_descs_varr
-#define call_arg_descs interp_ctx->call_arg_descs
 #define ff_interface_tab interp_ctx->ff_interface_tab
 
 static void get_icode (struct interp_ctx *interp_ctx, MIR_val_t *v, int code) {
@@ -603,7 +621,7 @@ static void generate_icode (MIR_context_t ctx, MIR_item_t func_item) {
 #endif
     }
   }
-  func_item->data = func_desc
+  func_desc
     = MIR_malloc (ctx->alloc, sizeof (struct func_desc) + VARR_LENGTH (MIR_val_t, code_varr) * sizeof (MIR_val_t));
   if (func_desc == NULL)
     (*MIR_get_error_func (ctx)) (MIR_alloc_error, "no memory for interpreter code");
@@ -620,6 +638,20 @@ static void generate_icode (MIR_context_t ctx, MIR_item_t func_item) {
   mir_assert (max_nreg < MIR_MAX_REG_NUM);
   func_desc->nregs = max_nreg + 1;
   func_desc->func_item = func_item;
+  INTERP_STORE_PTR (&func_item->data, (void *) func_desc); /* complete: publish it */
+}
+
+/* The function's icode, made on its first call by whichever thread gets
+   there first.  */
+static void *ensure_icode (MIR_context_t ctx, MIR_item_t func_item) {
+  struct interp_ctx *interp_ctx = ctx->interp_ctx;
+  void *data = INTERP_LOAD_PTR (&func_item->data);
+
+  if (data != NULL) return data;
+  INTERP_LOCK (interp_lock);
+  if (func_item->data == NULL) generate_icode (ctx, func_item);
+  INTERP_UNLOCK (interp_lock);
+  return INTERP_LOAD_PTR (&func_item->data);
 }
 
 static void finish_func_interpretation (MIR_item_t func_item, MIR_alloc_t alloc) {
@@ -935,7 +967,8 @@ static ALWAYS_INLINE int64_t get_mem_addr (MIR_val_t *bp, code_t c) { return bp[
 #endif
 
 static void call (MIR_context_t ctx, MIR_val_t *bp, MIR_op_t *insn_arg_ops, code_t ffi_address_ptr,
-                  MIR_item_t proto_item, void *addr, code_t res_ops, size_t nargs);
+                  MIR_item_t proto_item, void *addr, code_t res_ops, size_t nargs,
+                  MIR_val_t *arg_vals);
 
 #if MIR_INTERP_TRACE
 static void start_insn_trace (MIR_context_t ctx, const char *name, func_desc_t func_desc, code_t pc,
@@ -1037,8 +1070,7 @@ static code_t call_insn_execute (MIR_context_t ctx, code_t pc, MIR_val_t *bp, co
   MIR_item_t proto_item = get_a (ops + 3);
   void *func_addr = imm_p ? get_a (ops + 4) : *get_aop (bp, ops + 4);
   size_t start = proto_item->u.proto->nres + 5;
-
-  if (VARR_EXPAND (MIR_val_t, arg_vals_varr, nops)) arg_vals = VARR_ADDR (MIR_val_t, arg_vals_varr);
+  MIR_val_t *arg_vals = alloca (sizeof (MIR_val_t) * (nops + 1));
 
   for (size_t i = start; i < (size_t) nops + 3; i++) arg_vals[i - start] = bp[get_i (ops + i)];
 
@@ -1047,7 +1079,7 @@ static code_t call_insn_execute (MIR_context_t ctx, code_t pc, MIR_val_t *bp, co
 #endif
   call (ctx, bp, &insn->ops[proto_item->u.proto->nres + 2] /* arg ops */,
         ops + 2 /* ffi address holder */, proto_item, func_addr, ops + 5 /* results start */,
-        nops - start + 3 /* arg # */);
+        nops - start + 3 /* arg # */, arg_vals);
 #if MIR_INTERP_TRACE
   trace_insn_ident -= 2;
 #endif
@@ -2020,8 +2052,11 @@ static void *get_ff_interface (MIR_context_t ctx, size_t arg_vars_num, size_t nr
   ffi_s.nargs = nargs;
   ffi_s.res_types = res_types;
   ffi_s.arg_descs = arg_descs;
-  if (HTAB_DO (ff_interface_t, ff_interface_tab, &ffi_s, HTAB_FIND, tab_ffi))
+  INTERP_LOCK (interp_lock);
+  if (HTAB_DO (ff_interface_t, ff_interface_tab, &ffi_s, HTAB_FIND, tab_ffi)) {
+    INTERP_UNLOCK (interp_lock);
     return tab_ffi->interface_addr;
+  }
   ffi = MIR_malloc (ctx->alloc, sizeof (struct ff_interface) + sizeof (_MIR_arg_desc_t) * nargs
                     + sizeof (MIR_type_t) * nres);
   ffi->arg_vars_num = arg_vars_num;
@@ -2032,15 +2067,16 @@ static void *get_ff_interface (MIR_context_t ctx, size_t arg_vars_num, size_t nr
   memcpy (ffi->res_types, res_types, sizeof (MIR_type_t) * nres);
   memcpy (ffi->arg_descs, arg_descs, sizeof (_MIR_arg_desc_t) * nargs);
   ffi->interface_addr
-    = _MIR_get_ff_call (ctx, nres, res_types, nargs, call_arg_descs, arg_vars_num);
+    = _MIR_get_ff_call (ctx, nres, res_types, nargs, ffi->arg_descs, arg_vars_num);
   htab_res = HTAB_DO (ff_interface_t, ff_interface_tab, ffi, HTAB_INSERT, tab_ffi);
   mir_assert (!htab_res && ffi == tab_ffi);
+  INTERP_UNLOCK (interp_lock);
   return ffi->interface_addr;
 }
 
 static void call (MIR_context_t ctx, MIR_val_t *bp, MIR_op_t *insn_arg_ops, code_t ffi_address_ptr,
-                  MIR_item_t proto_item, void *addr, code_t res_ops, size_t nargs) {
-  struct interp_ctx *interp_ctx = ctx->interp_ctx;
+                  MIR_item_t proto_item, void *addr, code_t res_ops, size_t nargs,
+                  MIR_val_t *arg_vals) {
   size_t i, arg_vars_num, nres;
   MIR_val_t *res;
   MIR_type_t type;
@@ -2059,12 +2095,9 @@ static void call (MIR_context_t ctx, MIR_val_t *bp, MIR_op_t *insn_arg_ops, code
     arg_vars_num = VARR_LENGTH (MIR_var_t, proto->args);
   }
   nres = proto->nres;
-  if (VARR_EXPAND (MIR_val_t, call_res_args_varr, nargs + nres)
-      || VARR_EXPAND (_MIR_arg_desc_t, call_arg_descs_varr, nargs)) {
-    call_res_args = VARR_ADDR (MIR_val_t, call_res_args_varr);
-    call_arg_descs = VARR_ADDR (_MIR_arg_desc_t, call_arg_descs_varr);
-  }
-  if ((ff_interface_addr = ffi_address_ptr->a) == NULL) {
+  MIR_val_t *call_res_args = alloca (sizeof (MIR_val_t) * (nargs + nres + 1));
+  if ((ff_interface_addr = INTERP_LOAD_PTR (&ffi_address_ptr->a)) == NULL) {
+    _MIR_arg_desc_t *call_arg_descs = alloca (sizeof (_MIR_arg_desc_t) * (nargs + 1));
     for (i = 0; i < nargs; i++) {
       if (i < arg_vars_num) {
         call_arg_descs[i].type = arg_vars[i].type;
@@ -2087,9 +2120,9 @@ static void call (MIR_context_t ctx, MIR_val_t *bp, MIR_op_t *insn_arg_ops, code
                                                            : MIR_T_I64);
       }
     }
-    ff_interface_addr = ffi_address_ptr->a
-      = get_ff_interface (ctx, arg_vars_num, nres, proto->res_types, nargs, call_arg_descs,
-                          proto->vararg_p);
+    ff_interface_addr = get_ff_interface (ctx, arg_vars_num, nres, proto->res_types, nargs,
+                                          call_arg_descs, proto->vararg_p);
+    INTERP_STORE_PTR (&ffi_address_ptr->a, ff_interface_addr);
   }
 
   for (i = 0; i < nargs; i++) {
@@ -2152,12 +2185,7 @@ static void interp_init (MIR_context_t ctx) {
 #endif
   VARR_CREATE (MIR_insn_t, branches, alloc, 0);
   VARR_CREATE (MIR_val_t, code_varr, alloc, 0);
-  VARR_CREATE (MIR_val_t, arg_vals_varr, alloc, 0);
-  arg_vals = VARR_ADDR (MIR_val_t, arg_vals_varr);
-  VARR_CREATE (MIR_val_t, call_res_args_varr, alloc, 0);
-  VARR_CREATE (_MIR_arg_desc_t, call_arg_descs_varr, alloc, 0);
-  call_res_args = VARR_ADDR (MIR_val_t, call_res_args_varr);
-  call_arg_descs = VARR_ADDR (_MIR_arg_desc_t, call_arg_descs_varr);
+  INTERP_LOCK_INIT (interp_lock);
   HTAB_CREATE_WITH_FREE_FUNC (ff_interface_t, ff_interface_tab, alloc, 1000, ff_interface_hash,
                               ff_interface_eq, ff_interface_clear, alloc);
 #if MIR_INTERP_TRACE
@@ -2172,9 +2200,7 @@ static void interp_finish (MIR_context_t ctx) {
 
   VARR_DESTROY (MIR_insn_t, branches);
   VARR_DESTROY (MIR_val_t, code_varr);
-  VARR_DESTROY (MIR_val_t, arg_vals_varr);
-  VARR_DESTROY (MIR_val_t, call_res_args_varr);
-  VARR_DESTROY (_MIR_arg_desc_t, call_arg_descs_varr);
+  INTERP_LOCK_DESTROY (interp_lock);
   HTAB_DESTROY (ff_interface_t, ff_interface_tab);
   /* Clear func descs???  */
   MIR_free (ctx->alloc, ctx->interp_ctx);
@@ -2193,8 +2219,7 @@ static void interp_arr_varg (MIR_context_t ctx, MIR_item_t func_item, MIR_val_t 
   MIR_val_t *bp;
 
   mir_assert (func_item->item_type == MIR_func_item);
-  if (func_item->data == NULL) generate_icode (ctx, func_item);
-  func_desc = get_func_desc (func_item);
+  func_desc = ensure_icode (ctx, func_item);
   bp = alloca ((func_desc->nregs + 2) * sizeof (MIR_val_t));
   bp++; /* reserved for setjmp/longjmp */
   bp[0].a = va;
@@ -2212,12 +2237,10 @@ static void interp_arr_varg (MIR_context_t ctx, MIR_item_t func_item, MIR_val_t 
 }
 
 void MIR_interp (MIR_context_t ctx, MIR_item_t func_item, MIR_val_t *results, size_t nargs, ...) {
-  struct interp_ctx *interp_ctx = ctx->interp_ctx;
   va_list argp;
   size_t i;
+  MIR_val_t *arg_vals = alloca (sizeof (MIR_val_t) * (nargs + 1));
 
-  if (VARR_EXPAND (MIR_val_t, arg_vals_varr, nargs))
-    arg_vals = VARR_ADDR (MIR_val_t, arg_vals_varr);
   va_start (argp, nargs);
   for (i = 0; i < nargs; i++) arg_vals[i] = va_arg (argp, MIR_val_t);
 #if VA_LIST_IS_ARRAY_P
@@ -2233,8 +2256,7 @@ void MIR_interp_arr_varg (MIR_context_t ctx, MIR_item_t func_item, MIR_val_t *re
   MIR_val_t *bp;
 
   mir_assert (func_item->item_type == MIR_func_item);
-  if (func_item->data == NULL) generate_icode (ctx, func_item);
-  func_desc = get_func_desc (func_item);
+  func_desc = ensure_icode (ctx, func_item);
   bp = alloca ((func_desc->nregs + 2) * sizeof (MIR_val_t));
   bp++; /* reserved for setjmp/longjmp */
 #if VA_LIST_IS_ARRAY_P
@@ -2258,15 +2280,14 @@ void MIR_interp_arr (MIR_context_t ctx, MIR_item_t func_item, MIR_val_t *results
    common vararg implementation.  For some targets it might not
    work.  */
 static void interp (MIR_context_t ctx, MIR_item_t func_item, va_list va, MIR_val_t *results) {
-  struct interp_ctx *interp_ctx = ctx->interp_ctx;
   size_t nargs;
   MIR_var_t *arg_vars;
   MIR_func_t func = func_item->u.func;
+  MIR_val_t *arg_vals;
 
   nargs = func->nargs;
   arg_vars = VARR_ADDR (MIR_var_t, func->vars);
-  if (VARR_EXPAND (MIR_val_t, arg_vals_varr, nargs))
-    arg_vals = VARR_ADDR (MIR_val_t, arg_vals_varr);
+  arg_vals = alloca (sizeof (MIR_val_t) * (nargs + 1));
   for (size_t i = 0; i < nargs; i++) {
     MIR_type_t type = arg_vars[i].type;
     switch (type) {

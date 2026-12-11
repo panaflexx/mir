@@ -16,11 +16,14 @@
 #include <unistd.h>
 
 static inline int get_native_mem_protect_flags (MIR_mem_protect_t prot) {
+  /* While MIR writes code (a new function, a thunk redirect) the page stays
+     executable: other threads may be running code on the same page, and on
+     aarch64 that code also reads literal pools from it.  Dropping PROT_EXEC
+     here (it used to be PROT_WRITE | PROT_READ on Linux/aarch64) made every
+     thread on that page fault whenever one thread generated code lazily. */
   return prot == PROT_WRITE_EXEC ?
-#if defined(__riscv)
+#if defined(__riscv) || (defined(__linux__) && defined(__aarch64__))
     (PROT_WRITE | PROT_READ | PROT_EXEC)
-#elif defined(__linux__) && defined(__aarch64__)
-    (PROT_WRITE | PROT_READ)
 #else
     (PROT_WRITE | PROT_EXEC)
 #endif

@@ -97,6 +97,9 @@
 #include <assert.h>
 #include "mir-alloc.h"
 #include "real-time.h"
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 #if !defined(_WIN32)
 #include <sys/resource.h>
 #endif
@@ -302,6 +305,12 @@ DEF_VARR (uint64_t);
 
 struct gen_ctx {
   MIR_context_t ctx;
+#ifndef _WIN32
+  /* Lazy generation (MIR_set_lazy_gen_interface / lazy BB) runs when a
+     function or BB is first reached, on whatever thread reaches it.  The
+     generator's state is per context, so one thread generates at a time. */
+  pthread_mutex_t lazy_gen_lock;
+#endif
   unsigned optimize_level; /* 0:fast gen; 1:RA+combiner; 2: +GVN/CCP (default); >=3: everything  */
   MIR_item_t curr_func_item;
 #if !MIR_NO_GEN_DEBUG
@@ -11676,6 +11685,9 @@ void MIR_gen_init (MIR_context_t ctx) {
   if (gen_ctx == NULL) util_error (gen_ctx, "no memory");
 
   gen_ctx->ctx = ctx;
+#ifndef _WIN32
+  pthread_mutex_init (&gen_ctx->lazy_gen_lock, NULL);
+#endif
   optimize_level = 2;
   gen_ctx->target_ctx = NULL;
   gen_ctx->data_flow_ctx = NULL;
@@ -11795,6 +11807,9 @@ void MIR_gen_finish (MIR_context_t ctx) {
   if (collect_bb_stat_p)
     fprintf (stderr, "Overall bbs num = %llu, generated bbs num = %llu\n", overall_bbs_num,
              overall_gen_bbs_num);
+#ifndef _WIN32
+  pthread_mutex_destroy (&gen_ctx->lazy_gen_lock);
+#endif
   gen_free (gen_ctx, gen_ctx);
   *gen_ctx_ptr = NULL;
 }
@@ -11831,8 +11846,26 @@ static void generate_func_and_redirect (MIR_context_t ctx, MIR_item_t func_item,
   _MIR_redirect_thunk (ctx, func_item->addr, addr);
 }
 
+static void lazy_gen_lock (MIR_context_t ctx) {
+#ifndef _WIN32
+  pthread_mutex_lock (&(*gen_ctx_loc (ctx))->lazy_gen_lock);
+#endif
+}
+
+static void lazy_gen_unlock (MIR_context_t ctx) {
+#ifndef _WIN32
+  pthread_mutex_unlock (&(*gen_ctx_loc (ctx))->lazy_gen_lock);
+#endif
+}
+
 static void *generate_func_and_redirect_to_func_code (MIR_context_t ctx, MIR_item_t func_item) {
+  void *code = load_machine_code_atomic (func_item->u.func);
+
+  /* Another thread may have generated it while this one entered the wrapper. */
+  if (code != NULL && !machine_code_generation_in_progress_p (code)) return code;
+  lazy_gen_lock (ctx);
   generate_func_and_redirect (ctx, func_item, TRUE);
+  lazy_gen_unlock (ctx);
   return load_machine_code_atomic (func_item->u.func);
 }
 
@@ -12055,13 +12088,17 @@ static void generate_bb_version_machine_code (gen_ctx_t gen_ctx, bb_version_t bb
 }
 
 static void *bb_version_generator (gen_ctx_t gen_ctx, bb_version_t bb_version) {
-  generate_bb_version_machine_code (gen_ctx, bb_version);
+  lazy_gen_lock (gen_ctx->ctx);
+  if (bb_version->machine_code == NULL) generate_bb_version_machine_code (gen_ctx, bb_version);
+  lazy_gen_unlock (gen_ctx->ctx);
   return bb_version->machine_code;
 }
 
 /* attrs ignored ??? implement versions */
 static void *generate_func_and_redirect_to_bb_gen (MIR_context_t ctx, MIR_item_t func_item) {
+  lazy_gen_lock (ctx);
   generate_func_and_redirect (ctx, func_item, FALSE);
+  lazy_gen_unlock (ctx);
   return func_item->addr;
 }
 
