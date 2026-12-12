@@ -1770,6 +1770,27 @@ static void update_tied_regs (gen_ctx_t gen_ctx, MIR_reg_t reg) {
 
 static long remove_unreachable_bbs (gen_ctx_t gen_ctx);
 
+/* Triage aid: MIR_GEN_SKIP=gvn,licm,... skips the named optimizing passes
+   (clone_bbs gvn copy_prop dse licm pressure_relief ssa_combine jump_opt
+   coalesce combine), to find the one behind a miscompile;
+   MIR_GEN_SKIP_EXCEPT=name still runs them on that one function, to find
+   the function. */
+static int gen_skip_p_1 (gen_ctx_t gen_ctx, const char *pass) {
+  static const char *skip, *except;
+  static int init_p;
+  size_t n = strlen (pass);
+  if (!init_p) {
+    skip = getenv ("MIR_GEN_SKIP");
+    except = getenv ("MIR_GEN_SKIP_EXCEPT");
+    init_p = 1;
+  }
+  if (skip == NULL) return 0;
+  if (except != NULL && strcmp (except, curr_func_item->u.func->name) == 0) return 0;
+  for (const char *p = skip; (p = strstr (p, pass)) != NULL; p += n)
+    if ((p == skip || p[-1] == ',') && (p[n] == '\0' || p[n] == ',')) return 1;
+  return 0;
+}
+
 static void MIR_UNUSED new_temp_op (gen_ctx_t gen_ctx, MIR_op_t *temp_op) {
   MIR_context_t ctx = gen_ctx->ctx;
   *temp_op = MIR_new_reg_op (ctx, _MIR_new_temp_reg (ctx, MIR_T_I64, curr_func_item->u.func));
@@ -3762,9 +3783,7 @@ static MIR_insn_t transform_ident_imm (gen_ctx_t gen_ctx, MIR_insn_t insn) {
   MIR_insn_code_t code = insn->code;
   int comm_p = FALSE, src;
 
-  if (insn->ops[0].mode != MIR_OP_VAR || insn->ops[1].mode != MIR_OP_VAR
-      || insn->ops[2].mode != MIR_OP_VAR)
-    return insn;
+  /* Opcode first: ops[2] does not exist on a two-operand insn. */
   switch (code) {
   case MIR_ADD:
   case MIR_ADDS:
@@ -3778,6 +3797,9 @@ static MIR_insn_t transform_ident_imm (gen_ctx_t gen_ctx, MIR_insn_t insn) {
   case MIR_SUBS: break;
   default: return insn;
   }
+  if (insn->ops[0].mode != MIR_OP_VAR || insn->ops[1].mode != MIR_OP_VAR
+      || insn->ops[2].mode != MIR_OP_VAR)
+    return insn;
   if (!mov_int_op (insn->ops[2].data, &c)) {
     if (!comm_p || !mov_int_op (insn->ops[1].data, &c)) return insn;
     tmp = insn->ops[1];
@@ -4309,10 +4331,22 @@ static void copy_prop (gen_ctx_t gen_ctx) {
   int op_num, w, w2, sign_p, sign2_p;
   MIR_reg_t var, reg, new_reg, src_reg;
   insn_var_iterator_t iter;
+  bb_insn_t last_bb_insn = NULL;
+  int reprocess_n = 0;
 
   for (bb_t bb = DLIST_HEAD (bb_t, curr_cfg->bbs); bb != NULL; bb = DLIST_NEXT (bb_t, bb)) {
     for (bb_insn = DLIST_HEAD (bb_insn_t, bb->bb_insns); bb_insn != NULL; bb_insn = next_bb_insn) {
       next_bb_insn = DLIST_NEXT (bb_insn_t, bb_insn);
+      /* The ext rewrites below process an insn again (next_bb_insn =
+         bb_insn).  In an unreachable cycle of copies and exts (GVN folded
+         its entry) copy propagation and the ext-of-ext fold undo each other
+         forever: `ext c, b@1` -> `ext c, b` -> `ext c, b@1` ...  Cap it. */
+      if (bb_insn != last_bb_insn) {
+        last_bb_insn = bb_insn;
+        reprocess_n = 0;
+      } else if (++reprocess_n > 16) {
+        continue;
+      }
       insn = bb_insn->insn;
       if (MIR_addr_code_p (insn->code)) {
         continue; /* no input reg propagation */
@@ -4384,6 +4418,9 @@ static void copy_prop (gen_ctx_t gen_ctx) {
       w = get_ext_params (insn->code, &sign_p);
       if (w == 0 || insn->ops[1].mode != MIR_OP_VAR) continue;
       se = insn->ops[1].data;
+      /* An ext of its own result (`ext a, a` in a loop GVN cut off): the
+         ext-of-ext fold below would drop the only input edge and read it. */
+      if (se->def == bb_insn) continue;
       def_insn = se->def->insn;
       if (cmp_res64_p (def_insn->code)) {
         DEBUG (2, {
@@ -4457,6 +4494,10 @@ static void copy_prop (gen_ctx_t gen_ctx) {
         if ((se2 = def_insn->ops[2].data) == NULL || (mov_insn = se2->def->insn)->code != MIR_MOV
             || (mov_insn->ops[1].mode != MIR_OP_INT && mov_insn->ops[1].mode != MIR_OP_UINT))
           continue;
+        /* r2 defined by this very ext: a cycle only an unreachable block can
+           hold (GVN folded its entry).  The new and would take its r2 edge
+           from the insn deleted below. */
+        if ((se2 = def_insn->ops[1].data) == NULL || se2->def == bb_insn) continue;
         uint64_t c1 = mov_insn->ops[1].u.u;
         uint64_t c2 = w == 8 ? 0xff : w == 16 ? 0xffff : 0xffffffff;
         /* and r1,r2,c1; ... uext r, r1 => and r1,r2,c1; ... mov t, c1 & c2; and r, r2, t */
@@ -5672,9 +5713,13 @@ static void gvn_modify (gen_ctx_t gen_ctx) {
       case MIR_PHI:
         const_p = gvn_phi_val (bb_insn, &val);
         if (const_p) break;
+        /* A one-input phi is a copy -- unless its input is itself (a block
+           only it reaches: x = phi (x)).  Removing that moves its uses
+           onto the phi and then frees it. */
         if (insn->nops == 2 && insn->ops[0].mode == MIR_OP_VAR && insn->ops[1].mode == MIR_OP_VAR
             && !gen_tied_var_p (gen_ctx, insn->ops[0].u.var)
-            && !gen_tied_var_p (gen_ctx, insn->ops[1].u.var)) {
+            && !gen_tied_var_p (gen_ctx, insn->ops[1].u.var)
+            && ((ssa_edge_t) insn->ops[1].data)->def != bb_insn) {
           remove_copy (gen_ctx, insn);
           continue;
         }
@@ -6006,6 +6051,7 @@ static void gvn_modify (gen_ctx_t gen_ctx) {
           }
           update_mem_availability (gen_ctx, curr_available_mem, bb_insn);
         } else if (move_p (insn) && (se = insn->ops[1].data) != NULL && !fake_insn_p (se->def)
+                   && se->def != bb_insn /* x = x in a block only it reaches (phi case) */
                    && (se = se->def->insn->ops[se->def_op_num].data) != NULL && se->next_use == NULL
                    && !gen_tied_var_p (gen_ctx, insn->ops[0].u.var)
                    && !gen_tied_var_p (gen_ctx, insn->ops[1].u.var)) {
@@ -6679,9 +6725,13 @@ static void mark_as_moved (gen_ctx_t gen_ctx, bb_insn_t bb_insn,
   while (VARR_LENGTH (bb_insn_t, temp_bb_insns2) != 0) {
     bb_insn = VARR_POP (bb_insn_t, temp_bb_insns2);
     bitmap_set_bit_p (bb_insns_to_move_bitmap, bb_insn->index);
+    /* Follow inputs whose def is itself invariant and not yet marked.  The
+       test used to be on BB_INSN (always invariant here), which marked a
+       non-invariant def for moving and, on a cycle of defs, never ended. */
     FOREACH_IN_INSN_VAR (gen_ctx, iter, bb_insn->insn, var, op_num)
     if ((se = bb_insn->insn->ops[op_num].data) != NULL
-        && bitmap_bit_p (loop_invariant_bb_insn_bitmap, bb_insn->index))
+        && bitmap_bit_p (loop_invariant_bb_insn_bitmap, se->def->index)
+        && !bitmap_bit_p (bb_insns_to_move_bitmap, se->def->index))
       VARR_PUSH (bb_insn_t, temp_bb_insns2, se->def);
   }
 }
@@ -6746,6 +6796,11 @@ static int loop_licm (gen_ctx_t gen_ctx, loop_node_t loop) {
     insn = bb_insn->insn;
     FOREACH_OUT_INSN_VAR (gen_ctx, iter, insn, var, op_num) {
       for (se = insn->ops[op_num].data; se != NULL; se = se->next_use) {
+        /* Only uses in this loop's own BBs, as for the start invariants: a
+           use after the loop (or in a sibling) must not move into the
+           preheader -- it can run conditionally, or after a def that
+           stays put (`xors r, i_69, i_68` above its own load of i_69). */
+        if (se->use->bb->loop_node == NULL || se->use->bb->loop_node->parent != loop) continue;
         if (loop_invariant_p (gen_ctx, loop, se->use, loop_invariant_bb_insn_bitmap)
             && bitmap_set_bit_p (loop_invariant_bb_insn_bitmap, se->use->index))
           VARR_PUSH (bb_insn_t, loop_invariant_bb_insns, se->use);
@@ -11238,7 +11293,7 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
   gen_profile_ir_size (gen_ctx, "cfg");
   if (optimize_level >= 2 && !addr_insn_p) {
     double _pt = real_usec_time ();
-    if (clone_bbs (gen_ctx)) {
+    if (!gen_skip_p_1 (gen_ctx, "clone_bbs") && clone_bbs (gen_ctx)) {
       /* do not clone bbs before addr transformation: it can prevent addr transformations */
       DEBUG (2, {
         fprintf (debug_file, "+++++++++++++MIR after cloning BBs:\n");
@@ -11272,7 +11327,7 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
     undo_build_ssa (gen_ctx);
     gen_profile_mark ("O2.undo_ssa(addr)", _pt);
     _pt = real_usec_time ();
-    clone_bbs (gen_ctx);
+    if (!gen_skip_p_1 (gen_ctx, "clone_bbs")) clone_bbs (gen_ctx);
     gen_profile_mark ("O2.clone_bbs(addr)", _pt);
     gen_profile_ir_size (gen_ctx, "clone_bbs(addr)");
     _pt = real_usec_time ();
@@ -11290,7 +11345,7 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
   if (optimize_level >= 2) {
     double _pt = real_usec_time ();
     DEBUG (2, { fprintf (debug_file, "+++++++++++++GVN:\n"); });
-    gvn (gen_ctx);
+    if (!gen_skip_p_1 (gen_ctx, "gvn")) gvn (gen_ctx);
     gen_profile_mark ("O2.gvn", _pt);
     gen_profile_ir_size (gen_ctx, "gvn");
     DEBUG (2, {
@@ -11302,7 +11357,7 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
   if (optimize_level >= 2) {
     double _pt = real_usec_time ();
     DEBUG (2, { fprintf (debug_file, "+++++++++++++Copy Propagation:\n"); });
-    copy_prop (gen_ctx);
+    if (!gen_skip_p_1 (gen_ctx, "copy_prop")) copy_prop (gen_ctx);
     gen_profile_mark ("O2.copy_prop", _pt);
     gen_profile_ir_size (gen_ctx, "copy_prop");
     DEBUG (2, {
@@ -11313,7 +11368,7 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
   if (optimize_level >= 2) {
     double _pt = real_usec_time ();
     DEBUG (2, { fprintf (debug_file, "+++++++++++++DSE:\n"); });
-    dse (gen_ctx);
+    if (!gen_skip_p_1 (gen_ctx, "dse")) dse (gen_ctx);
     gen_profile_mark ("O2.dse", _pt);
     gen_profile_ir_size (gen_ctx, "dse");
     DEBUG (2, {
@@ -11335,7 +11390,7 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
     double _pt = real_usec_time ();
     build_loop_tree (gen_ctx);
     DEBUG (2, { print_loop_tree (gen_ctx, TRUE); });
-    if (licm (gen_ctx)) {
+    if (!gen_skip_p_1 (gen_ctx, "licm") && licm (gen_ctx)) {
       DEBUG (2, {
         fprintf (debug_file, "+++++++++++++MIR after loop invariant motion:\n");
         print_CFG (gen_ctx, TRUE, TRUE, TRUE, TRUE, NULL);
@@ -11348,7 +11403,7 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
   }
   if (optimize_level >= 2) {
     double _pt = real_usec_time ();
-    if (pressure_relief (gen_ctx)) {
+    if (!gen_skip_p_1 (gen_ctx, "pressure_relief") && pressure_relief (gen_ctx)) {
       DEBUG (2, {
         fprintf (debug_file, "+++++++++++++MIR after pressure relief:\n");
         print_CFG (gen_ctx, TRUE, TRUE, TRUE, TRUE, NULL);
@@ -11367,7 +11422,7 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
       print_CFG (gen_ctx, TRUE, TRUE, TRUE, TRUE, NULL);
     });
     _pt = real_usec_time ();
-    ssa_combine (gen_ctx);
+    if (!gen_skip_p_1 (gen_ctx, "ssa_combine")) ssa_combine (gen_ctx);
     gen_profile_mark ("O2.ssa_combine", _pt);
     gen_profile_ir_size (gen_ctx, "ssa_combine");
     DEBUG (2, {
@@ -11389,7 +11444,7 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
   if (optimize_level >= 2) {
     double _pt = real_usec_time ();
     DEBUG (2, { fprintf (debug_file, "+++++++++++++Jump optimization:\n"); });
-    jump_opt (gen_ctx);
+    if (!gen_skip_p_1 (gen_ctx, "jump_opt")) jump_opt (gen_ctx);
     gen_profile_mark ("O2.jump_opt", _pt);
     gen_profile_ir_size (gen_ctx, "jump_opt");
     DEBUG (2, {
@@ -11416,7 +11471,7 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
   if (optimize_level >= 2) {
     double _pt = real_usec_time ();
     collect_moves (gen_ctx);
-    if (consider_move_vars_only (gen_ctx)) {
+    if (!gen_skip_p_1 (gen_ctx, "coalesce") && consider_move_vars_only (gen_ctx)) {
       calculate_func_cfg_live_info (gen_ctx, FALSE);
       print_live_info (gen_ctx, "Live info before coalesce", TRUE, FALSE);
       coalesce (gen_ctx);
@@ -11473,7 +11528,7 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
     calculate_func_cfg_live_info (gen_ctx, FALSE);
     add_bb_insn_dead_vars (gen_ctx);
     print_live_info (gen_ctx, "Live info before combine", FALSE, FALSE);
-    combine (gen_ctx, machine_code_p); /* After combine the BB live info is still valid */
+    if (!gen_skip_p_1 (gen_ctx, "combine")) combine (gen_ctx, machine_code_p); /* After combine the BB live info is still valid */
     DEBUG (2, {
       fprintf (debug_file, "+++++++++++++MIR after combine:\n");
       print_CFG (gen_ctx, FALSE, FALSE, TRUE, FALSE, NULL);
