@@ -216,6 +216,8 @@ static const struct insn_desc insn_descs[] = {
   {MIR_FNEG, "fneg", {MIR_OP_FLOAT | OUT_FLAG, MIR_OP_FLOAT, MIR_OP_BOUND}},
   {MIR_DNEG, "dneg", {MIR_OP_DOUBLE | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_BOUND}},
   {MIR_LDNEG, "ldneg", {MIR_OP_LDOUBLE | OUT_FLAG, MIR_OP_LDOUBLE, MIR_OP_BOUND}},
+  {MIR_FABS, "fabs", {MIR_OP_FLOAT | OUT_FLAG, MIR_OP_FLOAT, MIR_OP_BOUND}},
+  {MIR_DABS, "dabs", {MIR_OP_DOUBLE | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_BOUND}},
   {MIR_ADDR, "addr", {MIR_OP_INT | OUT_FLAG, MIR_OP_REG, MIR_OP_BOUND}},     /* MIR_OP_REG! */
   {MIR_ADDR8, "addr8", {MIR_OP_INT | OUT_FLAG, MIR_OP_REG, MIR_OP_BOUND}},   /* MIR_OP_REG! */
   {MIR_ADDR16, "addr16", {MIR_OP_INT | OUT_FLAG, MIR_OP_REG, MIR_OP_BOUND}}, /* MIR_OP_REG! */
@@ -2461,10 +2463,10 @@ static void mir_inline_limits (int level, size_t *max_inline, size_t *max_call, 
     *max_func = 3000;
     break;
   default:
-    *max_inline = 200;
-    *max_call = 64;
+    *max_inline = 240;
+    *max_call = 140;
     *growth_pct = 300;
-    *max_func = 8000;
+    *max_func = 5000;
     break;
   }
 }
@@ -3852,6 +3854,14 @@ typedef struct {
 
 DEF_HTAB (val_t);
 
+#define FP_CONST_CACHE_SIZE 256
+struct fp_const_entry {
+  MIR_module_t module;
+  MIR_type_t type;
+  uint64_t bits;
+  MIR_item_t item;
+};
+
 struct simplify_ctx {
   HTAB (val_t) * val_tab;
   /* temp_insns is for branch or ret insns */
@@ -3860,6 +3870,7 @@ struct simplify_ctx {
   VARR (MIR_insn_t) * anchors;
   VARR (size_t) * alloca_sizes;
   size_t new_label_num, inlined_calls, inline_insns_before, inline_insns_after;
+  struct fp_const_entry fp_const_cache[FP_CONST_CACHE_SIZE];
 };
 
 #define val_tab ctx->simplify_ctx->val_tab
@@ -3877,6 +3888,7 @@ struct simplify_ctx {
 static void simplify_reset_inline_stats (MIR_context_t ctx) {
   if (ctx->simplify_ctx == NULL) return;
   inlined_calls = inline_insns_before = inline_insns_after = 0;
+  memset (ctx->simplify_ctx->fp_const_cache, 0, sizeof (ctx->simplify_ctx->fp_const_cache));
 }
 
 static void simplify_harvest_inline_stats (MIR_context_t ctx) {
@@ -3915,6 +3927,7 @@ static void simplify_init (MIR_context_t ctx) {
   VARR_CREATE (MIR_insn_t, anchors, ctx->alloc, 32);
   VARR_CREATE (size_t, alloca_sizes, ctx->alloc, 32);
   inlined_calls = inline_insns_before = inline_insns_after = 0;
+  memset (ctx->simplify_ctx->fp_const_cache, 0, sizeof (ctx->simplify_ctx->fp_const_cache));
 }
 
 static void simplify_finish (MIR_context_t ctx) {
@@ -3938,6 +3951,7 @@ static void simplify_finish (MIR_context_t ctx) {
 static void simplify_module_init (MIR_context_t ctx) {
   new_label_num = 0;
   VARR_TRUNC (uint8_t, used_label_p, 0);
+  memset (ctx->simplify_ctx->fp_const_cache, 0, sizeof (ctx->simplify_ctx->fp_const_cache));
 }
 
 static void vn_empty (MIR_context_t ctx) { HTAB_CLEAR (val_t, val_tab); }
@@ -4019,26 +4033,58 @@ static void simplify_op (MIR_context_t ctx, MIR_item_t func_item, MIR_insn_t ins
       MIR_module_t m = curr_module;
 
       curr_module = func_item->module;
-      _MIR_get_temp_item_name (ctx, curr_module, buff, sizeof (buff));
-      name = buff;
       if (op->mode == MIR_OP_STR) {
+        _MIR_get_temp_item_name (ctx, curr_module, buff, sizeof (buff));
+        name = buff;
         item = MIR_new_string_data (ctx, name, op->u.str);
         *op = MIR_new_ref_op (ctx, item);
+        if (func_item->addr != NULL) /* The function was already loaded: we should load new data */
+          load_bss_data_section (ctx, item, TRUE);
       } else {
-        if (op->mode == MIR_OP_FLOAT)
-          item = MIR_new_data (ctx, name, MIR_T_F, 1, (uint8_t *) &op->u.f);
-        else if (op->mode == MIR_OP_DOUBLE)
-          item = MIR_new_data (ctx, name, MIR_T_D, 1, (uint8_t *) &op->u.d);
-        else
-          item = MIR_new_data (ctx, name, MIR_T_LD, 1, (uint8_t *) &op->u.ld);
+        int reused_p = FALSE;
+        struct fp_const_entry *fe = NULL;
+        uint64_t fbits = 0;
         type = op->mode == MIR_OP_FLOAT ? MIR_T_F : op->mode == MIR_OP_DOUBLE ? MIR_T_D : MIR_T_LD;
+        if (op->mode == MIR_OP_FLOAT || op->mode == MIR_OP_DOUBLE) {
+          if (op->mode == MIR_OP_FLOAT) {
+            uint32_t b32 = 0;
+            memcpy (&b32, &op->u.f, sizeof (b32));
+            fbits = b32;
+          } else {
+            memcpy (&fbits, &op->u.d, sizeof (fbits));
+          }
+          size_t slot = (size_t) ((fbits ^ (fbits >> 32) ^ (fbits >> 17) ^ (uint64_t) type)
+                                  & (FP_CONST_CACHE_SIZE - 1));
+          fe = &ctx->simplify_ctx->fp_const_cache[slot];
+          if (fe->module == curr_module && fe->type == type && fe->bits == fbits
+              && fe->item != NULL) {
+            item = fe->item;
+            reused_p = TRUE;
+          }
+        }
+        if (!reused_p) {
+          _MIR_get_temp_item_name (ctx, curr_module, buff, sizeof (buff));
+          name = buff;
+          if (op->mode == MIR_OP_FLOAT)
+            item = MIR_new_data (ctx, name, MIR_T_F, 1, (uint8_t *) &op->u.f);
+          else if (op->mode == MIR_OP_DOUBLE)
+            item = MIR_new_data (ctx, name, MIR_T_D, 1, (uint8_t *) &op->u.d);
+          else
+            item = MIR_new_data (ctx, name, MIR_T_LD, 1, (uint8_t *) &op->u.ld);
+          if (func_item->addr != NULL)
+            load_bss_data_section (ctx, item, TRUE);
+          if (fe != NULL) {
+            fe->module = curr_module;
+            fe->type = type;
+            fe->bits = fbits;
+            fe->item = item;
+          }
+        }
         *op = MIR_new_ref_op (ctx, item);
         new_op = MIR_new_reg_op (ctx, vn_add_val (ctx, func, MIR_T_I64, MIR_INSN_BOUND, *op, *op));
         MIR_insert_insn_before (ctx, func_item, insn, MIR_new_insn (ctx, MIR_MOV, new_op, *op));
         *op = MIR_new_mem_op (ctx, type, 0, new_op.u.reg, 0, 1);
       }
-      if (func_item->addr != NULL) /* The function was already loaded: we should load new data */
-        load_bss_data_section (ctx, item, TRUE);
       curr_module = m;
     }
     if (move_p) return;
@@ -4217,6 +4263,7 @@ static void make_one_ret (MIR_context_t ctx, MIR_item_t func_item) {
   VARR_TRUNC (MIR_op_t, ret_ops, 0);
   /* Multi-result returns need fresh canonical regs, not regs borrowed from one branch.  */
   if (VARR_LENGTH (MIR_insn_t, ret_insns) > 1) {
+    MIR_insn_t after_last = DLIST_NEXT (MIR_insn_t, last_ret_insn);
     ret_label = MIR_new_label (ctx);
     for (i = 0; i < func->nres; i++) {
       mov_code = get_type_move_code (res_types[i]);
@@ -4246,10 +4293,17 @@ static void make_one_ret (MIR_context_t ctx, MIR_item_t func_item) {
                               MIR_new_insn (ctx, MIR_JMP, MIR_new_label_op (ctx, ret_label)));
       MIR_remove_insn (ctx, func_item, insn);
     }
-    MIR_append_insn (ctx, func_item, ret_label);
-    MIR_append_insn (ctx, func_item,
-                     MIR_new_insn_arr (ctx, MIR_RET, VARR_LENGTH (MIR_op_t, ret_ops),
-                                       VARR_ADDR (MIR_op_t, ret_ops)));
+    {
+      MIR_insn_t new_ret = MIR_new_insn_arr (ctx, MIR_RET, VARR_LENGTH (MIR_op_t, ret_ops),
+                                             VARR_ADDR (MIR_op_t, ret_ops));
+      if (after_last != NULL) {
+        MIR_insert_insn_before (ctx, func_item, after_last, ret_label);
+        MIR_insert_insn_before (ctx, func_item, after_last, new_ret);
+      } else {
+        MIR_append_insn (ctx, func_item, ret_label);
+        MIR_append_insn (ctx, func_item, new_ret);
+      }
+    }
     return;
   }
   for (i = 0; i < func->nres; i++) { /* generate ext insn before last ret */
@@ -4600,6 +4654,15 @@ static int inline_expand_ok_p (MIR_insn_code_t code, size_t called_n, size_t fun
 
   mir_inline_limits (mir_inline_level, &max_inline, &max_call, &growth_pct, &max_func);
   max_callee = (code == MIR_CALL) ? max_call : max_inline;
+  /* At -O3, allow slightly larger callees into small callers (e.g. oggenc's
+     _vp_tonemask/floor1_fit, sqlite3's patternCompare) without bloating giant
+     dispatch functions.  Also allow small helpers (<=80 insns, e.g.
+     sqlite3Utf8Read) to expand across all call sites of medium callers
+     (<1800 insns) so out-param locals can promote to registers. */
+  if (code == MIR_CALL && mir_inline_level >= 3 && func_n < 800 && max_callee < 220)
+    max_callee = 220;
+  if (mir_inline_level >= 3 && called_n <= 110 && func_n < 2400 && growth_pct < 600)
+    growth_pct = 600;
   if (max_callee == 0) {
     *why = 3; /* level */
     return FALSE;
@@ -4795,8 +4858,12 @@ static void process_inlines (MIR_context_t ctx, MIR_item_t func_item) {
     inline_insns_before++;
     inline_insns_after++;
     while (VARR_LENGTH (MIR_insn_t, anchors) != 0 && VARR_LAST (MIR_insn_t, anchors) == func_insn) {
+      size_t saved_alloca = VARR_POP (size_t, alloca_sizes);
       VARR_POP (MIR_insn_t, anchors);
-      curr_func_top_alloca_size = VARR_POP (size_t, alloca_sizes);
+      /* Keep sequential inlined callees' top_alloca slots disjoint while the
+         frame stays modest (<= 4 KiB) so distinct TBAA types from different
+         inlined callees never alias on a recycled stack offset. */
+      if (max_func_top_alloca_size > 4096) curr_func_top_alloca_size = saved_alloca;
     }
     next_func_insn = DLIST_NEXT (MIR_insn_t, func_insn);
     if (func_insn->code == MIR_LABEL) func_insn->ops[0].u.i = new_label_num++;
@@ -4905,7 +4972,8 @@ static void process_inlines (MIR_context_t ctx, MIR_item_t func_item) {
     VARR_TRUNC (MIR_insn_t, labels, 0);
     VARR_TRUNC (uint8_t, temp_data, 0);
     stop_insn = NULL;
-    if (!non_top_alloca_p) { /* store cold code when we have no BSTART/BEND */
+    { /* store cold code after the single RET/JRET at the end of the caller */
+      size_t cold_mark = VARR_LENGTH (MIR_insn_t, cold_insns);
       for (insn = DLIST_TAIL (MIR_insn_t, called_func->insns); insn != NULL;
            insn = DLIST_PREV (MIR_insn_t, insn)) {
         if (insn->code == MIR_RET || insn->code == MIR_JRET) break;
@@ -4915,8 +4983,14 @@ static void process_inlines (MIR_context_t ctx, MIR_item_t func_item) {
         store_labels_for_duplication (ctx, labels, temp_insns, insn, new_insn);
         VARR_PUSH (MIR_insn_t, cold_insns, new_insn);
       }
-      mir_assert (insn != NULL);
-      stop_insn = DLIST_NEXT (MIR_insn_t, insn);
+      if (insn != NULL) {
+        stop_insn = DLIST_NEXT (MIR_insn_t, insn);
+      } else {
+        while (VARR_LENGTH (MIR_insn_t, cold_insns) > cold_mark)
+          MIR_free (ctx->alloc, VARR_POP (MIR_insn_t, cold_insns));
+        VARR_TRUNC (MIR_insn_t, temp_insns, 0);
+        VARR_TRUNC (MIR_insn_t, labels, 0);
+      }
     }
     for (insn = DLIST_HEAD (MIR_insn_t, called_func->insns); insn != stop_insn;
          insn = DLIST_NEXT (MIR_insn_t, insn)) {

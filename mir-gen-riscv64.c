@@ -1671,6 +1671,8 @@ static const struct pattern patterns[] = {
   {MIR_NEGS, "r r", "O3b F0 f20 rd0 hs0 rS1"}, /* subw rd,z,rs2 */
   {MIR_FNEG, "r r", "O53 F1 f10 rd0 rs1 rS1"}, /* fsgnjn.s rd,rs1,rs2 */
   {MIR_DNEG, "r r", "O53 F1 f11 rd0 rs1 rS1"}, /* fsgnjn.d rd,rs1,rs2 */
+  {MIR_FABS, "r r", "O53 F2 f10 rd0 rs1 rS1"}, /* fsgnjx.s rd,rs1,rs1 */
+  {MIR_DABS, "r r", "O53 F2 f11 rd0 rs1 rS1"}, /* fsgnjx.d rd,rs1,rs1 */
   // ldneg is a builtin
 
   {MIR_LSH, "r r r", "O33 F1 f0 rd0 rs1 rS2"},  /* sll rd,rs1,rs2 */

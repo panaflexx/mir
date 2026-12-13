@@ -1371,11 +1371,14 @@ static const struct pattern patterns[] = {
 
 #define NEG "o31 O104 rt0 ra1"
 #define FNEG "o63 O40 rt0 rb1"
+#define FABS "o63 O264 rt0 rb1"
 
   {MIR_NEG, "r r", NEG},   /* neg Rt,Ra */
   {MIR_NEGS, "r r", NEG},  /* neg Rt,Ra */
   {MIR_FNEG, "r r", FNEG}, /* fneg rt,rb */
   {MIR_DNEG, "r r", FNEG}, /* fneg rt,rb */
+  {MIR_FABS, "r r", FABS}, /* fabs rt,rb */
+  {MIR_DABS, "r r", FABS}, /* fabs rt,rb */
 // ldneg is a builtin
 
 #define SHR(s) "o31 O" #s " ra0 rs1 rb2"

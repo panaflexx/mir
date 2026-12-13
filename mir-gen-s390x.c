@@ -1380,6 +1380,8 @@ static const struct pattern patterns[] = {
   {MIR_NEGS, "r r", "13* r0 R1"},  /* lcr r0,r1 */
   {MIR_FNEG, "r r", "b303 r0 R1"}, /* lcebr r0,r1 */
   {MIR_DNEG, "r r", "b313 r0 R1"}, /* lcdbr r0,r1 */
+  {MIR_FABS, "r r", "b300 r0 R1"}, /* lpebr r0,r1 */
+  {MIR_DABS, "r r", "b310 r0 R1"}, /* lpdbr r0,r1 */
                                    // ldneg is a builtin
 
   {MIR_LSH, "r r r", "eb:0d r0 R1 s2"}, /* sllg r0,r2,b3 */

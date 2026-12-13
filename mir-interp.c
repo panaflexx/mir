@@ -877,6 +877,26 @@ static ALWAYS_INLINE int64_t get_mem_addr (MIR_val_t *bp, code_t c) { return bp[
     r = get_2fops (bp, ops, &p); \
     *r = op p;                   \
   } while (0)
+
+#define FABS_OP()                \
+  do {                           \
+    float *r, p;                 \
+    uint32_t u;                  \
+    r = get_2fops (bp, ops, &p); \
+    memcpy (&u, &p, 4);          \
+    u &= 0x7fffffffu;            \
+    memcpy (r, &u, 4);           \
+  } while (0)
+
+#define DABS_OP()                \
+  do {                           \
+    double *r, p;                \
+    uint64_t u;                  \
+    r = get_2dops (bp, ops, &p); \
+    memcpy (&u, &p, 8);          \
+    u &= 0x7fffffffffffffffULL;  \
+    memcpy (r, &u, 8);           \
+  } while (0)
 #define FOP3(op)                       \
   do {                                 \
     float *r, p1, p2;                  \
@@ -1176,7 +1196,7 @@ static void OPTIMIZE eval (MIR_context_t ctx, func_desc_t func_desc, MIR_val_t *
     REP6 (LAB_EL, MIR_EXT8, MIR_EXT16, MIR_EXT32, MIR_UEXT8, MIR_UEXT16, MIR_UEXT32);
     REP6 (LAB_EL, MIR_I2F, MIR_I2D, MIR_I2LD, MIR_UI2F, MIR_UI2D, MIR_UI2LD);
     REP8 (LAB_EL, MIR_F2I, MIR_D2I, MIR_LD2I, MIR_F2D, MIR_F2LD, MIR_D2F, MIR_D2LD, MIR_LD2F);
-    REP6 (LAB_EL, MIR_LD2D, MIR_NEG, MIR_NEGS, MIR_FNEG, MIR_DNEG, MIR_LDNEG);
+    REP8 (LAB_EL, MIR_LD2D, MIR_NEG, MIR_NEGS, MIR_FNEG, MIR_DNEG, MIR_LDNEG, MIR_FABS, MIR_DABS);
     REP6 (LAB_EL, MIR_ADDR, MIR_ADDR8, MIR_ADDR16, MIR_ADDR32, MIR_ADD, MIR_ADDS);
     REP8 (LAB_EL, MIR_FADD, MIR_DADD, MIR_LDADD, MIR_SUB, MIR_SUBS, MIR_FSUB, MIR_DSUB, MIR_LDSUB);
     REP8 (LAB_EL, MIR_MUL, MIR_MULS, MIR_FMUL, MIR_DMUL, MIR_LDMUL, MIR_DIV, MIR_DIVS, MIR_UDIV);
@@ -1456,6 +1476,8 @@ static void OPTIMIZE eval (MIR_context_t ctx, func_desc_t func_desc, MIR_val_t *
   SCASE (MIR_FNEG, 2, FOP2 (-));
   SCASE (MIR_DNEG, 2, DOP2 (-));
   SCASE (MIR_LDNEG, 2, LDOP2 (-));
+  SCASE (MIR_FABS, 2, FABS_OP ());
+  SCASE (MIR_DABS, 2, DABS_OP ());
 
   CASE (MIR_ADDR8, 2) {
     offset = addr_offset8;

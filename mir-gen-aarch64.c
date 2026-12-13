@@ -245,9 +245,16 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
   MIR_op_t arg_op, temp_op, arg_reg_op, ret_reg_op, mem_op;
   MIR_insn_code_t new_insn_code, ext_code;
   MIR_insn_t new_insn, prev_insn, next_insn, ext_insn, insn1, insn2;
-  MIR_insn_t prev_call_insn = DLIST_PREV (MIR_insn_t, call_insn);
-  MIR_insn_t curr_prev_call_insn = prev_call_insn;
+  /* Keep an in-BB anchor before call_insn: if call_insn is the first insn of
+     its BB (e.g. after GVN removes a dominating null-check branch),
+     DLIST_PREV(call_insn) lives in the previous BB and inserting after it
+     splits the call prologue across BBs and corrupts bb->bb_insns order. */
+  MIR_insn_t sp_anchor = MIR_new_insn_arr (ctx, MIR_USE, 0, NULL);
+  MIR_insn_t prev_call_insn, curr_prev_call_insn;
   uint32_t n_iregs, n_vregs;
+
+  gen_add_insn_before (gen_ctx, call_insn, sp_anchor);
+  prev_call_insn = curr_prev_call_insn = sp_anchor;
 
   if (call_insn->code == MIR_INLINE) call_insn->code = MIR_CALL;
   if (proto->args == NULL) {
@@ -474,6 +481,7 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
     next_insn = DLIST_NEXT (MIR_insn_t, new_insn);
     create_new_bb_insns (gen_ctx, call_insn, next_insn, call_insn);
   }
+  gen_delete_insn (gen_ctx, sp_anchor);
 }
 
 static long double mir_i2ld (int64_t i) { return i; }
@@ -705,7 +713,7 @@ typedef struct label_ref label_ref_t;
 DEF_VARR (label_ref_t);
 
 struct target_ctx {
-  unsigned char alloca_p, block_arg_func_p, leaf_p, short_bb_branch_p;
+  unsigned char alloca_p, block_arg_func_p, leaf_p, atomic_call_p, short_bb_branch_p;
   unsigned char named_int_arg_regs_num, named_fp_arg_regs_num;
   size_t small_aggregate_save_area;
   MIR_insn_t temp_jump;
@@ -723,6 +731,7 @@ struct target_ctx {
 #define alloca_p gen_ctx->target_ctx->alloca_p
 #define block_arg_func_p gen_ctx->target_ctx->block_arg_func_p
 #define leaf_p gen_ctx->target_ctx->leaf_p
+#define atomic_call_p gen_ctx->target_ctx->atomic_call_p
 #define short_bb_branch_p gen_ctx->target_ctx->short_bb_branch_p
 #define named_int_arg_regs_num gen_ctx->target_ctx->named_int_arg_regs_num
 #define named_fp_arg_regs_num gen_ctx->target_ctx->named_fp_arg_regs_num
@@ -848,6 +857,7 @@ static void target_machinize (gen_ctx_t gen_ctx) {
   named_fp_arg_regs_num = fp_arg_num > 8 ? 8 : fp_arg_num;
   alloca_p = FALSE;
   leaf_p = TRUE;
+  atomic_call_p = FALSE;
   for (insn = DLIST_HEAD (MIR_insn_t, func->insns); insn != NULL; insn = next_insn) {
     MIR_item_t proto_item, func_import_item;
     int nargs;
@@ -968,6 +978,7 @@ static void target_machinize (gen_ctx_t gen_ctx) {
     } else if ((new_insn = machinize_atomic_insn (gen_ctx, insn)) != NULL) {
       next_insn = new_insn;
       leaf_p = FALSE;
+      atomic_call_p = TRUE;
     } else if (MIR_call_code_p (code)) {
       machinize_call (gen_ctx, insn);
       leaf_p = FALSE;
@@ -1028,6 +1039,81 @@ static void fsave (gen_ctx_t gen_ctx, MIR_insn_t anchor, int disp, MIR_reg_t bas
 }
 #endif
 
+static int aarch64_safety_trap_call_p (MIR_insn_t insn) {
+  if (!MIR_call_code_p (insn->code) || insn->nops < 2) return FALSE;
+  if (insn->ops[0].mode != MIR_OP_REF || insn->ops[0].u.ref == NULL
+      || insn->ops[0].u.ref->item_type != MIR_proto_item)
+    return FALSE;
+  MIR_proto_t proto = insn->ops[0].u.ref->u.proto;
+  return proto->name != NULL && strcmp (proto->name, "__safety_trap_p") == 0;
+}
+
+static int aarch64_tail_call_eligible_p (MIR_func_t func, MIR_insn_t call_insn,
+                                         MIR_insn_t *del_ext_out) {
+  MIR_proto_t proto;
+  size_t i, int_args = 0, fp_args = 0;
+  MIR_insn_t next, ext_in = NULL;
+
+  *del_ext_out = NULL;
+  if (call_insn->code != MIR_CALL || call_insn->nops < 2) return FALSE;
+  if (call_insn->ops[0].mode != MIR_OP_REF || call_insn->ops[0].u.ref == NULL
+      || call_insn->ops[0].u.ref->item_type != MIR_proto_item)
+    return FALSE;
+  if (call_insn->ops[1].mode != MIR_OP_VAR) return FALSE;
+  MIR_reg_t fn_reg = call_insn->ops[1].u.var;
+  if (fn_reg >= V0_HARD_REG || fn_reg == SP_HARD_REG || fn_reg == FP_HARD_REG
+      || fn_reg == LINK_HARD_REG)
+    return FALSE;
+  proto = call_insn->ops[0].u.ref->u.proto;
+  if (proto->vararg_p || proto->nres != func->nres) return FALSE;
+  for (i = 0; i < func->nres; i++) {
+    if (proto->res_types[i] != func->res_types[i] || MIR_all_blk_type_p (proto->res_types[i]))
+      return FALSE;
+  }
+  if (proto->args != NULL) {
+    for (i = 0; i < VARR_LENGTH (MIR_var_t, proto->args); i++) {
+      MIR_type_t at = VARR_GET (MIR_var_t, proto->args, i).type;
+      if (MIR_all_blk_type_p (at)) return FALSE;
+      if (at == MIR_T_F || at == MIR_T_D || at == MIR_T_LD) {
+        if (++fp_args > 8) return FALSE;
+      } else {
+        if (++int_args > 8) return FALSE;
+      }
+    }
+  }
+  next = DLIST_NEXT (MIR_insn_t, call_insn);
+  /* Bail if machinize_call emitted stack-arg cleanup right after the call. */
+  if (next != NULL && next->code == MIR_ADD && next->ops[0].mode == MIR_OP_VAR
+      && next->ops[0].u.var == SP_HARD_REG)
+    return FALSE;
+  /* Allow a single redundant return-type extension (e.g. ext32 hr0, hr0)
+     immediately after the call before MIR_RET. */
+  if (func->nres == 1 && next != NULL && next->code == get_ext_code (func->res_types[0])
+      && next->ops[0].mode == MIR_OP_VAR && next->ops[1].mode == MIR_OP_VAR
+      && next->ops[0].u.var == R0_HARD_REG && next->ops[1].u.var == R0_HARD_REG) {
+    ext_in = next;
+    next = DLIST_NEXT (MIR_insn_t, next);
+  }
+  while (next != NULL && next->code == MIR_USE) next = DLIST_NEXT (MIR_insn_t, next);
+  if (next != NULL && next->code == MIR_JMP && next->ops[0].mode == MIR_OP_LABEL) {
+    MIR_insn_t target = next->ops[0].u.label;
+    while (target != NULL && (target->code == MIR_LABEL || target->code == MIR_USE))
+      target = DLIST_NEXT (MIR_insn_t, target);
+    if (target != NULL && target->code == MIR_RET) {
+      *del_ext_out = ext_in;
+      return TRUE;
+    }
+    return FALSE;
+  }
+  while (next != NULL && (next->code == MIR_LABEL || next->code == MIR_USE))
+    next = DLIST_NEXT (MIR_insn_t, next);
+  if (next != NULL && next->code == MIR_RET) {
+    *del_ext_out = ext_in;
+    return TRUE;
+  }
+  return FALSE;
+}
+
 static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_regs,
                                        size_t stack_slots_num) {
   MIR_context_t ctx = gen_ctx->ctx;
@@ -1049,6 +1135,68 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
   if (leaf_p && !alloca_p && saved_iregs_num == 0 && saved_fregs_num == 0 && !func->vararg_p
       && stack_slots_num == 0 && !block_arg_func_p && small_aggregate_save_area == 0)
     return;
+  /* Cold-trap shrink-wrapping & leaf tail-call optimization:
+     When a function needs no stack frame except for calls, and every call is
+     either a cold noreturn _safety_trap or an eligible tail call, omit the
+     hot-path prologue/epilogue completely, push a 16-byte frame inside each
+     cold trap block (preserving stack traces), and turn tail calls into br. */
+  if (!leaf_p && !atomic_call_p && !alloca_p && saved_iregs_num == 0 && saved_fregs_num == 0
+      && !func->vararg_p && !func->jret_p && stack_slots_num == 0 && !block_arg_func_p
+      && small_aggregate_save_area == 0) {
+    int all_special_p = TRUE, any_special_p = FALSE;
+    for (MIR_insn_t in = DLIST_HEAD (MIR_insn_t, func->insns); in != NULL;
+         in = DLIST_NEXT (MIR_insn_t, in)) {
+      if (!MIR_call_code_p (in->code)) continue;
+      MIR_insn_t dummy_ext = NULL;
+      if (aarch64_safety_trap_call_p (in) || aarch64_tail_call_eligible_p (func, in, &dummy_ext)) {
+        any_special_p = TRUE;
+      } else {
+        all_special_p = FALSE;
+        break;
+      }
+    }
+    if (all_special_p && any_special_p) {
+      sp_reg_op = _MIR_new_var_op (ctx, SP_HARD_REG);
+      fp_reg_op = _MIR_new_var_op (ctx, FP_HARD_REG);
+      for (MIR_insn_t in = DLIST_HEAD (MIR_insn_t, func->insns), next_in; in != NULL;
+           in = next_in) {
+        next_in = DLIST_NEXT (MIR_insn_t, in);
+        if (!MIR_call_code_p (in->code)) continue;
+        if (aarch64_safety_trap_call_p (in)) {
+          /* Push minimal 16-byte fp/lr frame only in the cold trap path. */
+          gen_add_insn_before (gen_ctx, in,
+                               MIR_new_insn (ctx, MIR_SUB, sp_reg_op, sp_reg_op,
+                                             MIR_new_int_op (ctx, 16)));
+          gen_mov (gen_ctx, in, MIR_MOV,
+                   _MIR_new_var_mem_op (ctx, MIR_T_I64, 8, SP_HARD_REG, MIR_NON_VAR, 1),
+                   _MIR_new_var_op (ctx, LINK_HARD_REG));
+          gen_mov (gen_ctx, in, MIR_MOV,
+                   _MIR_new_var_mem_op (ctx, MIR_T_I64, 0, SP_HARD_REG, MIR_NON_VAR, 1),
+                   fp_reg_op);
+          gen_mov (gen_ctx, in, MIR_MOV, fp_reg_op, sp_reg_op);
+        } else {
+          MIR_insn_t del_ext = NULL;
+          MIR_op_t fn_op = in->ops[1];
+          aarch64_tail_call_eligible_p (func, in, &del_ext);
+          if (del_ext != NULL) {
+            if (next_in == del_ext) next_in = DLIST_NEXT (MIR_insn_t, del_ext);
+            gen_delete_insn (gen_ctx, del_ext);
+          }
+          /* Mutate the call in-place to MIR_JMPI (br fn_reg); keep any
+             following MIR_RET intact if other paths may jump to it. */
+          in->code = MIR_JMPI;
+          in->ops[0] = fn_op;
+          in->nops = 1;
+          MIR_insn_t after = DLIST_NEXT (MIR_insn_t, in);
+          if (after != NULL && after->code == MIR_JMP) {
+            if (next_in == after) next_in = DLIST_NEXT (MIR_insn_t, after);
+            gen_delete_insn (gen_ctx, after);
+          }
+        }
+      }
+      return;
+    }
+  }
   sp_reg_op = _MIR_new_var_op (ctx, SP_HARD_REG);
   fp_reg_op = _MIR_new_var_op (ctx, FP_HARD_REG);
   /* Prologue: */
@@ -1709,6 +1857,8 @@ static const struct pattern patterns[] = {
   {MIR_NEGS, "r r", "4b0003e0:ff2003e0 rd0 rm1"}, /* neg Wd,Wm */
   {MIR_FNEG, "r r", "1e214000:fffffc00 vd0 vn1"}, /* fneg Sd,Sn */
   {MIR_DNEG, "r r", "1e614000:fffffc00 vd0 vn1"}, /* fneg Dd,Dn */
+  {MIR_FABS, "r r", "1e20c000:fffffc00 vd0 vn1"}, /* fabs Sd,Sn */
+  {MIR_DABS, "r r", "1e60c000:fffffc00 vd0 vn1"}, /* fabs Dd,Dn */
   // ldneg is a builtin
 
   {MIR_LSH, "r r r", "9ac02000:ffe0fc00 rd0 rn1 rm2"},  /* lsl Rd,Rn,Rm */
@@ -1727,14 +1877,20 @@ static const struct pattern patterns[] = {
   {MIR_URSHS, "r r Sr", "53007c00:ffc0fc00 rd0 rn1 S"},  /* lsr Wd,Wn,S */
 
   // ??? adding shift, negate, immediate
-  {MIR_AND, "r r r", "8a000000:ffe0fc00 rd0 rn1 rm2"},  /* and Rd,Rn,Rm */
-  {MIR_ANDS, "r r r", "0a000000:ffe0fc00 rd0 rn1 rm2"}, /* and Wd,Wn,Wm */
+  {MIR_AND, "r r r", "8a000000:ffe0fc00 rd0 rn1 rm2"},   /* and Rd,Rn,Rm */
+  {MIR_AND, "r r KL", "92000000:ff800000 rd0 rn1 KL"},   /* and Rd,Rn,#imm */
+  {MIR_ANDS, "r r r", "0a000000:ffe0fc00 rd0 rn1 rm2"},  /* and Wd,Wn,Wm */
+  {MIR_ANDS, "r r Kl", "12000000:ff800000 rd0 rn1 Kl"},  /* and Wd,Wn,#imm */
 
-  {MIR_OR, "r r r", "aa000000:ffe0fc00 rd0 rn1 rm2"},  /* orr Rd,Rn,Rm */
-  {MIR_ORS, "r r r", "2a000000:ffe0fc00 rd0 rn1 rm2"}, /* orr Wd,Wn,Wm */
+  {MIR_OR, "r r r", "aa000000:ffe0fc00 rd0 rn1 rm2"},    /* orr Rd,Rn,Rm */
+  {MIR_OR, "r r KL", "b2000000:ff800000 rd0 rn1 KL"},    /* orr Rd,Rn,#imm */
+  {MIR_ORS, "r r r", "2a000000:ffe0fc00 rd0 rn1 rm2"},   /* orr Wd,Wn,Wm */
+  {MIR_ORS, "r r Kl", "32000000:ff800000 rd0 rn1 Kl"},   /* orr Wd,Wn,#imm */
 
-  {MIR_XOR, "r r r", "ca000000:ffe0fc00 rd0 rn1 rm2"},  /* eor Rd,Rn,Rm */
-  {MIR_XORS, "r r r", "4a000000:ffe0fc00 rd0 rn1 rm2"}, /* eor Wd,Wn,Wm */
+  {MIR_XOR, "r r r", "ca000000:ffe0fc00 rd0 rn1 rm2"},   /* eor Rd,Rn,Rm */
+  {MIR_XOR, "r r KL", "d2000000:ff800000 rd0 rn1 KL"},   /* eor Rd,Rn,#imm */
+  {MIR_XORS, "r r r", "4a000000:ffe0fc00 rd0 rn1 rm2"},  /* eor Wd,Wn,Wm */
+  {MIR_XORS, "r r Kl", "52000000:ff800000 rd0 rn1 Kl"},  /* eor Wd,Wn,#imm */
 
   // ??? can we add scale
   {MIR_I2F, "r r", "9e220000:ffff0000 vd0 rn1"},  /* scvtf Sd,Rn */
@@ -1904,6 +2060,44 @@ static int lshift_const_p (int64_t v, int short_p, int *immr, int *imms) {
   return TRUE;
 }
 
+/* Encode an AArch64 logical bitmask immediate (N, immr, imms) for 64-bit
+   or 32-bit (SHORT_P) AND/ORR/EOR.  Returns FALSE if V is not encodable. */
+static int log_imm_const_p (uint64_t v, int short_p, int *immN, int *immr, int *imms) {
+  int size, ctz, ones;
+  uint64_t mask, pat, prev, rising, norm;
+
+  if (short_p) {
+    v &= 0xffffffffULL;
+    if (v == 0 || v == 0xffffffffULL) return FALSE;
+    v |= (v << 32);
+    size = 32;
+  } else {
+    if (v == 0 || v == ~0ULL) return FALSE;
+    size = 64;
+  }
+  while (size > 2) {
+    int half = size >> 1;
+    uint64_t hm = ((uint64_t) 1 << half) - 1;
+    if ((v & hm) == ((v >> half) & hm))
+      size = half;
+    else
+      break;
+  }
+  mask = (size == 64) ? ~0ULL : (((uint64_t) 1 << size) - 1);
+  pat = v & mask;
+  prev = ((pat << 1) | (pat >> (size - 1))) & mask;
+  rising = pat & ~prev;
+  if (rising == 0 || (rising & (rising - 1)) != 0) return FALSE;
+  ctz = __builtin_ctzll (rising);
+  norm = (ctz == 0) ? pat : (((pat >> ctz) | (pat << (size - ctz))) & mask);
+  if ((norm & (norm + 1)) != 0) return FALSE;
+  ones = __builtin_ctzll (norm + 1);
+  *immN = (size == 64) ? 1 : 0;
+  *immr = (size - ctz) & (size - 1);
+  *imms = (size == 64) ? (ones - 1) : (((~((size << 1) - 1)) & 0x3f) | (ones - 1));
+  return TRUE;
+}
+
 static int pattern_match_p (gen_ctx_t gen_ctx, const struct pattern *pat, MIR_insn_t insn) {
   MIR_context_t ctx = gen_ctx->ctx;
   size_t nop, nops = MIR_insn_nops (ctx, insn);
@@ -2062,6 +2256,15 @@ static int pattern_match_p (gen_ctx_t gen_ctx, const struct pattern *pat, MIR_in
       }
       break;
     }
+    case 'K': {
+      int immN, immr, imms;
+
+      if (op.mode != MIR_OP_INT && op.mode != MIR_OP_UINT) return FALSE;
+      ch = *++p;
+      gen_assert (ch == 'l' || ch == 'L');
+      if (!log_imm_const_p (op.u.u, ch == 'l', &immN, &immr, &imms)) return FALSE;
+      break;
+    }
     case 'l':
       if (op.mode != MIR_OP_LABEL) return FALSE;
       break;
@@ -2180,7 +2383,7 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
     int d;
     uint32_t opcode = 0, opcode_mask = 0xffffffff;
     int rd = -1, rn = -1, rm = -1, ra = -1, disp = -1, scale = -1;
-    int immr = -1, imms = -1, imm16 = -1, imm16_shift = -1, imm12 = -1, imm12_shift = -1;
+    int immN = -1, immr = -1, imms = -1, imm16 = -1, imm16_shift = -1, imm12 = -1, imm12_shift = -1;
     MIR_op_t op;
     int label_ref_num = -1, switch_table_addr_p = FALSE;
 
@@ -2339,6 +2542,17 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
         imms = read_hex (&p);
         break;
       }
+      case 'K': { /* KL, Kl: logical bitmask immediate */
+        int flag;
+
+        op = insn->ops[2];
+        gen_assert (op.mode == MIR_OP_INT || op.mode == MIR_OP_UINT);
+        ch = *++p;
+        gen_assert (ch == 'L' || ch == 'l');
+        flag = log_imm_const_p (op.u.u, ch == 'l', &immN, &immr, &imms);
+        gen_assert (flag);
+        break;
+      }
       case 'T': {
         gen_assert (!switch_table_addr_p && switch_table_adr_insn_start < 0);
         switch_table_addr_p = TRUE;
@@ -2399,6 +2613,11 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
       gen_assert (disp < (1 << 12));
       opcode |= disp << 10;
       opcode_mask = check_and_set_mask (opcode_mask, 0xfff << 10);
+    }
+    if (immN >= 0) {
+      gen_assert (immN <= 1);
+      opcode |= (uint32_t) immN << 22;
+      opcode_mask = check_and_set_mask (opcode_mask, 1u << 22);
     }
     if (immr >= 0) {
       gen_assert (immr < (1 << 6));
@@ -2471,11 +2690,12 @@ static int target_memory_ok_p (gen_ctx_t gen_ctx, MIR_op_t *op_ref) {
   gen_assert (op_ref->mode == MIR_OP_VAR_MEM);
   MIR_context_t ctx = gen_ctx->ctx;
   size_t size = _MIR_type_size (ctx, op_ref->u.var_mem.type);
-  int scale = gen_int_log2 ((int64_t) size);
+  int scale = (int) size;
 
+  if (scale <= 0 || op_ref->u.var_mem.base == MIR_NON_VAR) return FALSE;
   if (op_ref->u.var_mem.disp == 0
-      && ((op_ref->u.var_mem.index == MIR_NON_VAR || op_ref->u.var_mem.scale == 1
-           || op_ref->u.var_mem.scale == scale)))
+      && (op_ref->u.var_mem.index == MIR_NON_VAR || op_ref->u.var_mem.scale == 1
+          || op_ref->u.var_mem.scale == scale))
     return TRUE;
   if (op_ref->u.var_mem.index == MIR_NON_VAR && op_ref->u.var_mem.disp >= 0
       && op_ref->u.var_mem.disp % scale == 0 && op_ref->u.var_mem.disp / scale < (1 << 12))
@@ -2664,6 +2884,64 @@ static void record_line_map (gen_ctx_t gen_ctx, MIR_insn_t insn, size_t pc) {
 }
 #endif
 
+static int int_branch_cond (MIR_insn_code_t code, int *is_32_p, int *is_test_p) {
+  *is_32_p = 0;
+  *is_test_p = 0;
+  switch (code) {
+  case MIR_BEQ: return 0x0;
+  case MIR_BEQS: *is_32_p = 1; return 0x0;
+  case MIR_BNE: return 0x1;
+  case MIR_BNES: *is_32_p = 1; return 0x1;
+  case MIR_UBGE: return 0x2;
+  case MIR_UBGES: *is_32_p = 1; return 0x2;
+  case MIR_UBLT: return 0x3;
+  case MIR_UBLTS: *is_32_p = 1; return 0x3;
+  case MIR_UBGT: return 0x8;
+  case MIR_UBGTS: *is_32_p = 1; return 0x8;
+  case MIR_UBLE: return 0x9;
+  case MIR_UBLES: *is_32_p = 1; return 0x9;
+  case MIR_BGE: return 0xa;
+  case MIR_BGES: *is_32_p = 1; return 0xa;
+  case MIR_BLT: return 0xb;
+  case MIR_BLTS: *is_32_p = 1; return 0xb;
+  case MIR_BGT: return 0xc;
+  case MIR_BGTS: *is_32_p = 1; return 0xc;
+  case MIR_BLE: return 0xd;
+  case MIR_BLES: *is_32_p = 1; return 0xd;
+  case MIR_BF: *is_test_p = 1; return 0x0;
+  case MIR_BFS: *is_32_p = 1; *is_test_p = 1; return 0x0;
+  case MIR_BT: *is_test_p = 1; return 0x1;
+  case MIR_BTS: *is_32_p = 1; *is_test_p = 1; return 0x1;
+  default: return -1;
+  }
+}
+
+static int fp_branch_cond (MIR_insn_code_t code, int *is_double_p) {
+  switch (code) {
+  case MIR_FBEQ: *is_double_p = 0; return 0x0; /* eq */
+  case MIR_DBEQ: *is_double_p = 1; return 0x0; /* eq */
+  case MIR_FBNE: *is_double_p = 0; return 0x1; /* ne */
+  case MIR_DBNE: *is_double_p = 1; return 0x1; /* ne */
+  case MIR_FBGE: *is_double_p = 0; return 0xa; /* ge */
+  case MIR_DBGE: *is_double_p = 1; return 0xa; /* ge */
+  case MIR_FBGT: *is_double_p = 0; return 0xc; /* gt */
+  case MIR_DBGT: *is_double_p = 1; return 0xc; /* gt */
+  default: return -1;
+  }
+}
+
+static int label_single_ref_p (MIR_func_t func, MIR_insn_t label, MIR_insn_t only_ref) {
+  for (MIR_lref_data_t lref = func->first_lref; lref != NULL; lref = lref->next)
+    if (lref->label == label || lref->label2 == label) return FALSE;
+  for (MIR_insn_t in = DLIST_HEAD (MIR_insn_t, func->insns); in != NULL;
+       in = DLIST_NEXT (MIR_insn_t, in)) {
+    if (in == only_ref || in->code == MIR_LABEL) continue;
+    for (size_t k = 0; k < in->nops; k++)
+      if (in->ops[k].mode == MIR_OP_LABEL && in->ops[k].u.label == label) return FALSE;
+  }
+  return TRUE;
+}
+
 static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
   MIR_context_t ctx = gen_ctx->ctx;
   size_t i;
@@ -2690,6 +2968,143 @@ static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
 #if !MIR_NO_DBINFO
       record_line_map (gen_ctx, insn, VARR_LENGTH (uint8_t, result_code));
 #endif
+      /* Exact IEEE-754 ARM64 FP branch negation & branchless fcsel:
+         ARM64 fcmpe sets NZCV=0011 on NaN, so b.le/b.lt/b.ne/b.eq are the
+         exact IEEE-754 negations of b.gt/b.ge/b.eq/b.ne (including NaN). */
+      {
+        int is_double = 0;
+        int fcond = fp_branch_cond (insn->code, &is_double);
+        MIR_insn_t next_in = DLIST_NEXT (MIR_insn_t, insn);
+        if (fcond >= 0 && insn->ops[0].mode == MIR_OP_LABEL && insn->ops[1].mode == MIR_OP_VAR
+            && insn->ops[2].mode == MIR_OP_VAR && insn->ops[1].u.var >= V0_HARD_REG
+            && insn->ops[2].u.var >= V0_HARD_REG && next_in != NULL && next_in->code == MIR_JMP
+            && next_in->ops[0].mode == MIR_OP_LABEL) {
+          MIR_insn_t l1 = insn->ops[0].u.label;
+          MIR_insn_t l2 = next_in->ops[0].u.label;
+          int l1_immediately_follows = FALSE;
+          MIR_insn_t scan;
+          for (scan = DLIST_NEXT (MIR_insn_t, next_in);
+               scan != NULL && (scan->code == MIR_LABEL || scan->code == MIR_USE);
+               scan = DLIST_NEXT (MIR_insn_t, scan)) {
+            if (scan == l1) l1_immediately_follows = TRUE;
+          }
+          if (l1_immediately_follows) {
+            uint32_t vn = (uint32_t) (insn->ops[1].u.var - V0_HARD_REG);
+            uint32_t vm = (uint32_t) (insn->ops[2].u.var - V0_HARD_REG);
+            uint32_t fcmpe_op = (is_double ? 0x1e602010u : 0x1e202010u) | (vm << 16) | (vn << 5);
+            /* Pattern B: FB<cond> L1; JMP L2; L1: FMOV/DMOV dst, src; L2: -> fcmpe; fcsel */
+            if (DLIST_NEXT (MIR_insn_t, next_in) == l1 && scan != NULL
+                && DLIST_NEXT (MIR_insn_t, l1) == scan
+                && (scan->code == MIR_FMOV || scan->code == MIR_DMOV)
+                && scan->ops[0].mode == MIR_OP_VAR && scan->ops[1].mode == MIR_OP_VAR
+                && scan->ops[0].u.var >= V0_HARD_REG && scan->ops[1].u.var >= V0_HARD_REG) {
+              int l2_follows_body = FALSE;
+              for (MIR_insn_t s2 = DLIST_NEXT (MIR_insn_t, scan);
+                   s2 != NULL && (s2->code == MIR_LABEL || s2->code == MIR_USE);
+                   s2 = DLIST_NEXT (MIR_insn_t, s2)) {
+                if (s2 == l2) {
+                  l2_follows_body = TRUE;
+                  break;
+                }
+              }
+              if (l2_follows_body && label_single_ref_p (curr_func_item->u.func, l1, insn)) {
+                uint32_t vd = (uint32_t) (scan->ops[0].u.var - V0_HARD_REG);
+                uint32_t vs = (uint32_t) (scan->ops[1].u.var - V0_HARD_REG);
+                uint32_t fcsel_op = (scan->code == MIR_DMOV ? 0x1e600c00u : 0x1e200c00u)
+                                    | (vd << 16) | ((uint32_t) fcond << 12) | (vs << 5) | vd;
+                put_uint64 (gen_ctx, fcmpe_op, 4);
+                put_uint64 (gen_ctx, fcsel_op, 4);
+                set_label_disp (gen_ctx, l1, VARR_LENGTH (uint8_t, result_code));
+                insn = scan;
+                continue;
+              }
+            }
+            /* Pattern A: FB<cond> L1; JMP L2; ... L1: -> fcmpe; b.!<cond> L2 */
+            {
+              label_ref_t lr;
+              put_uint64 (gen_ctx, fcmpe_op, 4);
+              lr.abs_addr_p = FALSE;
+              lr.short_p = TRUE;
+              lr.label_val_disp = VARR_LENGTH (uint8_t, result_code);
+              lr.u.label = l2;
+              VARR_PUSH (label_ref_t, label_refs, lr);
+              put_uint64 (gen_ctx, 0x54000000u | (uint32_t) (fcond ^ 1), 4);
+              insn = next_in;
+              continue;
+            }
+          }
+        }
+      }
+      /* Branchless integer csel: B<cond> L1, a, b; MOV dst, src; ... L1:
+         -> cmp a, b; [movz x10, #imm;] csel dst, dst, src, <cond> */
+      {
+        int is_32 = 0, is_test = 0;
+        int icond = int_branch_cond (insn->code, &is_32, &is_test);
+        MIR_insn_t body = DLIST_NEXT (MIR_insn_t, insn);
+        if (icond >= 0 && insn->ops[0].mode == MIR_OP_LABEL && insn->ops[1].mode == MIR_OP_VAR
+            && insn->ops[1].u.var < SP_HARD_REG && body != NULL && body->code == MIR_MOV
+            && body->ops[0].mode == MIR_OP_VAR && body->ops[0].u.var < SP_HARD_REG) {
+          MIR_insn_t l1 = insn->ops[0].u.label;
+          int l1_follows = FALSE;
+          for (MIR_insn_t s = DLIST_NEXT (MIR_insn_t, body);
+               s != NULL && (s->code == MIR_LABEL || s->code == MIR_USE);
+               s = DLIST_NEXT (MIR_insn_t, s)) {
+            if (s == l1) {
+              l1_follows = TRUE;
+              break;
+            }
+          }
+          if (l1_follows) {
+            uint32_t cmp_op = 0;
+            int cmp_ok = FALSE;
+            uint32_t rn = (uint32_t) insn->ops[1].u.var;
+            if (is_test) {
+              cmp_op = (is_32 ? 0x7100001fu : 0xf100001fu) | (rn << 5);
+              cmp_ok = TRUE;
+            } else if (insn->ops[2].mode == MIR_OP_VAR && insn->ops[2].u.var < SP_HARD_REG) {
+              uint32_t rm = (uint32_t) insn->ops[2].u.var;
+              cmp_op = (is_32 ? 0x6b00001fu : 0xeb00001fu) | (rm << 16) | (rn << 5);
+              cmp_ok = TRUE;
+            } else if (insn->ops[2].mode == MIR_OP_INT || insn->ops[2].mode == MIR_OP_UINT) {
+              int imm12 = 0;
+              int sh = arithm_const (insn->ops[2].u.u, &imm12);
+              if (sh >= 0) {
+                cmp_op = (is_32 ? 0x7100001fu : 0xf100001fu) | ((uint32_t) sh << 22)
+                         | ((uint32_t) imm12 << 10) | (rn << 5);
+                cmp_ok = TRUE;
+              }
+            }
+            if (cmp_ok) {
+              uint32_t xd = (uint32_t) body->ops[0].u.var;
+              uint32_t xm = 32;
+              int emit_movz = FALSE;
+              uint32_t movz_imm = 0;
+              if (body->ops[1].mode == MIR_OP_VAR && body->ops[1].u.var < SP_HARD_REG) {
+                xm = (uint32_t) body->ops[1].u.var;
+              } else if (body->ops[1].mode == MIR_OP_INT || body->ops[1].mode == MIR_OP_UINT) {
+                uint64_t v = body->ops[1].u.u;
+                if (v == 0) {
+                  xm = 31; /* xzr */
+                } else if (v <= 0xffffu && xd != R10_HARD_REG) {
+                  xm = R10_HARD_REG;
+                  emit_movz = TRUE;
+                  movz_imm = (uint32_t) v;
+                }
+              }
+              if (xm <= 31) {
+                put_uint64 (gen_ctx, cmp_op, 4);
+                if (emit_movz)
+                  put_uint64 (gen_ctx, 0xd2800000u | (movz_imm << 5) | R10_HARD_REG, 4);
+                put_uint64 (gen_ctx,
+                            0x9a800000u | (xm << 16) | ((uint32_t) icond << 12) | (xd << 5) | xd,
+                            4);
+                insn = body;
+                continue;
+              }
+            }
+          }
+        }
+      }
       if (tls_native_mov_p (gen_ctx, insn)) {
         emit_tls_addr_native (gen_ctx, insn);
         continue;

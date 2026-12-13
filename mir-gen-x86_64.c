@@ -103,7 +103,7 @@ static const MIR_insn_code_t target_io_dup_op_insn_codes[] = {
   MIR_DSUB,  MIR_LDSUB, MIR_MUL,    MIR_MULS,       MIR_FMUL,  MIR_DMUL,  MIR_LDMUL, MIR_FDIV,
   MIR_DDIV,  MIR_LDDIV, MIR_AND,    MIR_ANDS,       MIR_OR,    MIR_ORS,   MIR_XOR,   MIR_XORS,
   MIR_LSH,   MIR_LSHS,  MIR_RSH,    MIR_RSHS,       MIR_URSH,  MIR_URSHS, MIR_NEG,   MIR_NEGS,
-  MIR_FNEG,  MIR_DNEG,  MIR_LDNEG,  MIR_ADDO,       MIR_ADDOS, MIR_SUBO,  MIR_SUBOS, MIR_MULO,
+  MIR_FNEG,  MIR_DNEG,  MIR_LDNEG,  MIR_FABS,       MIR_DABS,  MIR_ADDO,  MIR_ADDOS, MIR_SUBO,  MIR_SUBOS, MIR_MULO,
   MIR_MULOS, MIR_UMULO, MIR_UMULOS, MIR_INSN_BOUND,
 };
 
@@ -1757,6 +1757,8 @@ static struct pattern patterns[] = {
   {MIR_FNEG, "r 0", "Y 0F 57 r0 c0000000080000000", 0},    /* xorps r0,80000000 */
   {MIR_DNEG, "r 0", "66 Y 0F 57 r0 c8000000000000000", 0}, /* xorpd r0,0x8000000000000000 */
   {MIR_LDNEG, "mld mld", "DB /5 m1; D9 E0; DB /7 m0", 0},  /* fld m1; fchs; fstp m0 */
+  {MIR_FABS, "r 0", "Y 0F 54 r0 c000000007fffffff", 0},    /* andps r0,7fffffff */
+  {MIR_DABS, "r 0", "66 Y 0F 54 r0 c7fffffffffffffff", 0}, /* andpd r0,0x7fffffffffffffff */
 
   IOP (MIR_ADD, "03", "01", "83 /0", "81 /0") /* x86_64 int additions */
 
