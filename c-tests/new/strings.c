@@ -6,8 +6,6 @@
  * The suite runs with -fno-exceptions, so nothing here may throw (Substr with
  * pos past the end does).
  */
-#include <stddef.h>
-
 int printf (const char *, ...);
 int strcmp (const char *, const char *);
 
@@ -23,11 +21,11 @@ static void check (int cond, const char *label) {
 int main (void) {
   String s = "Hello, this is a test";
 
-  /* Length / Find */
+  /* Length / IndexOf.  A miss is -1. */
   check (s.Length () == 21, "length");
-  check (s.Find ("this") == 7, "find");
-  check (s.Find ("nope") == (size_t) -1, "find-miss");
-  check (s.Find ("") == 0, "find-empty");
+  check (s.IndexOf ("this") == 7, "index");
+  check (s.IndexOf ("nope") == -1, "index-miss");
+  check (s.IndexOf ("") == 0, "index-empty");
 
   /* Substr (with clamping) */
   String sub = s.Substr (0, 5);
