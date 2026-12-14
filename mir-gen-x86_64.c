@@ -218,10 +218,14 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
   MIR_op_t arg_op, new_arg_op, temp_op, ret_reg_op, mem_op;
   MIR_insn_code_t new_insn_code, ext_code;
   MIR_insn_t new_insn, prev_insn, next_insn, ext_insn;
-  MIR_insn_t prev_call_insn = DLIST_PREV (MIR_insn_t, call_insn);
+  /* Anchor in the call's own BB.  If the call is the first insn of its BB
+     (GVN can delete a dominating null-check branch), DLIST_PREV(call) lives
+     in the previous BB.  Inserting the arg-stack setup after that insn
+     interleaves the two blocks and the coalesce live walk fails. */
+  MIR_insn_t sp_anchor = MIR_new_insn_arr (ctx, MIR_USE, 0, NULL);
   uint32_t n_iregs, n_xregs, n_fregs;
 
-  assert (prev_call_insn != NULL);
+  gen_add_insn_before (gen_ctx, call_insn, sp_anchor);
   if (call_insn->code == MIR_INLINE) call_insn->code = MIR_CALL;
   if (proto->args == NULL) {
     nargs = 0;
@@ -269,7 +273,6 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
     if (MIR_blk_type_p (type)) {
       gen_assert (arg_op.mode == MIR_OP_VAR_MEM);
       size = (arg_op.u.var_mem.disp + 7) / 8 * 8;
-      gen_assert (prev_call_insn != NULL); /* call_insn should not be 1st after simplification */
     }
 #ifndef _WIN32
     if ((type == MIR_T_BLK + 1 && get_int_arg_reg (int_arg_num) != MIR_NON_VAR
@@ -334,7 +337,7 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
         temp_op = _MIR_new_var_op (ctx, gen_new_temp_reg (gen_ctx, MIR_T_I64, func));
         mem_op = _MIR_new_var_mem_op (ctx, MIR_T_I64, 0, arg_op.u.var_mem.base, MIR_NON_VAR, 1);
         load_insn = MIR_new_insn (ctx, MIR_MOV, temp_op, mem_op);
-        gen_add_insn_after (gen_ctx, prev_call_insn, load_insn);
+        gen_add_insn_after (gen_ctx, sp_anchor, load_insn);
         arg_op = temp_op;
       } else if (size > 0 && size <= 2 * 8) { /* upto 2 moves */
         disp = 0;
@@ -344,7 +347,7 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
           mem_op
             = _MIR_new_var_mem_op (ctx, MIR_T_I64, disp, arg_op.u.var_mem.base, MIR_NON_VAR, 1);
           load_insn = MIR_new_insn (ctx, MIR_MOV, temp_op, mem_op);
-          gen_add_insn_after (gen_ctx, prev_call_insn, load_insn);
+          gen_add_insn_after (gen_ctx, sp_anchor, load_insn);
           disp += 8;
 #ifdef _WIN32
           dest_disp = block_offset;
@@ -389,14 +392,14 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
         ops[3] = _MIR_new_var_op (ctx, get_int_arg_reg (1));
         ops[4] = _MIR_new_var_op (ctx, get_int_arg_reg (2));
         new_insn = MIR_new_insn_arr (ctx, MIR_CALL, 5, ops);
-        gen_add_insn_after (gen_ctx, prev_call_insn, new_insn);
+        gen_add_insn_after (gen_ctx, sp_anchor, new_insn);
         new_insn = MIR_new_insn (ctx, MIR_MOV, ops[4], MIR_new_int_op (ctx, size));
-        gen_add_insn_after (gen_ctx, prev_call_insn, new_insn);
+        gen_add_insn_after (gen_ctx, sp_anchor, new_insn);
         new_insn
           = MIR_new_insn (ctx, MIR_MOV, ops[3], _MIR_new_var_op (ctx, arg_op.u.var_mem.base));
-        gen_add_insn_after (gen_ctx, prev_call_insn, new_insn);
+        gen_add_insn_after (gen_ctx, sp_anchor, new_insn);
         new_insn = MIR_new_insn (ctx, MIR_MOV, ops[2], dest_reg_op);
-        gen_add_insn_after (gen_ctx, prev_call_insn, new_insn);
+        gen_add_insn_after (gen_ctx, sp_anchor, new_insn);
 #ifdef _WIN32
         start_dest_disp = block_offset;
         block_offset += size;
@@ -406,9 +409,9 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
 #endif
         new_insn = MIR_new_insn (ctx, MIR_ADD, dest_reg_op, _MIR_new_var_op (ctx, SP_HARD_REG),
                                  MIR_new_int_op (ctx, start_dest_disp));
-        gen_add_insn_after (gen_ctx, prev_call_insn, new_insn);
+        gen_add_insn_after (gen_ctx, sp_anchor, new_insn);
         new_insn = MIR_new_insn (ctx, MIR_MOV, ops[1], MIR_new_ref_op (ctx, memcpy_import_item));
-        gen_add_insn_after (gen_ctx, prev_call_insn, new_insn);
+        gen_add_insn_after (gen_ctx, sp_anchor, new_insn);
         call_insn->ops[i]
           = _MIR_new_var_mem_op (ctx, MIR_T_BLK, arg_op.u.var_mem.disp, dest_reg, MIR_NON_VAR, 1);
 #ifdef _WIN32
@@ -472,8 +475,7 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
                                           : MIR_MOV);
       mem_op = _MIR_new_var_mem_op (ctx, mem_type, arg_stack_size, SP_HARD_REG, MIR_NON_VAR, 1);
       new_insn = MIR_new_insn (ctx, new_insn_code, mem_op, arg_op);
-      gen_assert (prev_call_insn != NULL); /* call_insn should not be 1st after simplification */
-      MIR_insert_insn_after (ctx, curr_func_item, prev_call_insn, new_insn);
+      MIR_insert_insn_after (ctx, curr_func_item, sp_anchor, new_insn);
       prev_insn = DLIST_PREV (MIR_insn_t, new_insn);
       next_insn = DLIST_NEXT (MIR_insn_t, new_insn);
       create_new_bb_insns (gen_ctx, prev_insn, next_insn, call_insn);
@@ -483,7 +485,7 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
 #else
       arg_stack_size += type == MIR_T_LD ? 16 : 8;
 #endif
-      if (ext_insn != NULL) gen_add_insn_after (gen_ctx, prev_call_insn, ext_insn);
+      if (ext_insn != NULL) gen_add_insn_after (gen_ctx, sp_anchor, ext_insn);
     }
   }
 #ifndef _WIN32
@@ -539,9 +541,9 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
     new_insn
       = MIR_new_insn (ctx, MIR_SUB, _MIR_new_var_op (ctx, SP_HARD_REG),
                       _MIR_new_var_op (ctx, SP_HARD_REG), MIR_new_int_op (ctx, arg_stack_size));
-    MIR_insert_insn_after (ctx, curr_func_item, prev_call_insn, new_insn);
+    MIR_insert_insn_after (ctx, curr_func_item, sp_anchor, new_insn);
     next_insn = DLIST_NEXT (MIR_insn_t, new_insn);
-    create_new_bb_insns (gen_ctx, prev_call_insn, next_insn, call_insn);
+    create_new_bb_insns (gen_ctx, sp_anchor, next_insn, call_insn);
     new_insn
       = MIR_new_insn (ctx, MIR_ADD, _MIR_new_var_op (ctx, SP_HARD_REG),
                       _MIR_new_var_op (ctx, SP_HARD_REG), MIR_new_int_op (ctx, arg_stack_size));
@@ -550,6 +552,7 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
     create_new_bb_insns (gen_ctx, call_insn, next_insn, call_insn);
   }
   if (arg_stack_size != 0) prohibit_omitting_fp (gen_ctx);
+  gen_delete_insn (gen_ctx, sp_anchor);
 }
 
 static float mir_ui2f (uint64_t i) { return (float) i; }
@@ -1757,8 +1760,8 @@ static struct pattern patterns[] = {
   {MIR_FNEG, "r 0", "Y 0F 57 r0 c0000000080000000", 0},    /* xorps r0,80000000 */
   {MIR_DNEG, "r 0", "66 Y 0F 57 r0 c8000000000000000", 0}, /* xorpd r0,0x8000000000000000 */
   {MIR_LDNEG, "mld mld", "DB /5 m1; D9 E0; DB /7 m0", 0},  /* fld m1; fchs; fstp m0 */
-  {MIR_FABS, "r 0", "Y 0F 54 r0 c000000007fffffff", 0},    /* andps r0,7fffffff */
-  {MIR_DABS, "r 0", "66 Y 0F 54 r0 c7fffffffffffffff", 0}, /* andpd r0,0x7fffffffffffffff */
+  {MIR_FABS, "r 0", "Y 0F 54 r0 c000000007FFFFFFF", 0},    /* andps r0,7fffffff */
+  {MIR_DABS, "r 0", "66 Y 0F 54 r0 c7FFFFFFFFFFFFFFF", 0}, /* andpd r0,0x7fffffffffffffff */
 
   IOP (MIR_ADD, "03", "01", "83 /0", "81 /0") /* x86_64 int additions */
 
