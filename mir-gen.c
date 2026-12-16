@@ -8204,6 +8204,89 @@ static bb_insn_t combine_branch_and_cmp (gen_ctx_t gen_ctx, bb_insn_t bb_insn) {
   return bb_insn;
 }
 
+#ifdef TARGET_ROTL64_UNSPEC
+#ifndef TARGET_ROTATE_AMOUNT
+#define TARGET_ROTATE_AMOUNT(width, c) (c) /* the unspec's amount: rotl by c */
+#endif
+/* Rotate idiom: (x << c) | (x >> (W - c)) with an unsigned right shift and
+   0 < c < W becomes one target rotate (unspec rotl res, x, c), for targets
+   that define TARGET_ROTL64_UNSPEC / TARGET_ROTL32_UNSPEC (amount given by
+   TARGET_ROTATE_AMOUNT: x86 takes c for rol, aarch64 W - c for ror).  ^ and + combine
+   the halves the same way as |, as their bits never overlap.  Hashes and
+   ciphers (SipHash, xxHash, ChaCha) are mostly rotates; without this each
+   costs three instructions. */
+static int rotate_half_p (gen_ctx_t gen_ctx, MIR_op_t *op_ref, MIR_insn_code_t code,
+                          MIR_insn_t *def_ref, int64_t *c) {
+  ssa_edge_t se;
+  MIR_insn_t def;
+
+  if (op_ref->mode != MIR_OP_VAR || (se = op_ref->data) == NULL) return FALSE;
+  def = se->def->insn;
+  if (def->code != code || def->ops[1].mode != MIR_OP_VAR) return FALSE;
+  if (!get_int_const (gen_ctx, &def->ops[2], c)) return FALSE;
+  *def_ref = def;
+  return TRUE;
+}
+
+static bb_insn_t combine_rotate (gen_ctx_t gen_ctx, bb_insn_t bb_insn) {
+  MIR_context_t ctx = gen_ctx->ctx;
+  MIR_func_t func = curr_func_item->u.func;
+  MIR_insn_t insn = bb_insn->insn, lsh = NULL, ursh = NULL, new_insn;
+  MIR_insn_code_t code = insn->code, lsh_code, ursh_code;
+  ssa_edge_t lse, use;
+  MIR_reg_t x;
+  int64_t c1, c2, width;
+  uint64_t unspec_code;
+  int i;
+
+  if (code == MIR_OR || code == MIR_XOR || code == MIR_ADD) {
+    lsh_code = MIR_LSH;
+    ursh_code = MIR_URSH;
+    width = 64;
+    unspec_code = TARGET_ROTL64_UNSPEC;
+  } else if (code == MIR_ORS || code == MIR_XORS || code == MIR_ADDS) {
+    lsh_code = MIR_LSHS;
+    ursh_code = MIR_URSHS;
+    width = 32;
+    unspec_code = TARGET_ROTL32_UNSPEC;
+  } else {
+    return NULL;
+  }
+  if (insn->ops[0].mode != MIR_OP_VAR) return NULL;
+  for (i = 1; i <= 2; i++)
+    if (rotate_half_p (gen_ctx, &insn->ops[i], lsh_code, &lsh, &c1)
+        && rotate_half_p (gen_ctx, &insn->ops[3 - i], ursh_code, &ursh, &c2))
+      break;
+  if (i > 2 || c1 <= 0 || c1 >= width || c1 + c2 != width) return NULL;
+  /* the same value shifted both ways: one SSA var, not a fixed hard reg */
+  x = lsh->ops[1].u.var;
+  if (ursh->ops[1].u.var != x || x <= MAX_HARD_REG
+      || MIR_reg_hard_reg_name (ctx, x - MAX_HARD_REG, func) != NULL)
+    return NULL;
+  lse = lsh->ops[1].data;
+  use = ursh->ops[1].data;
+  if ((lse == NULL) != (use == NULL)
+      || (lse != NULL && (lse->def != use->def || lse->def_op_num != use->def_op_num)))
+    return NULL;
+  new_insn = _MIR_new_unspec_insn (ctx, 4, MIR_new_int_op (ctx, (int64_t) unspec_code),
+                                   insn->ops[0], /* with its ssa use list */
+                                   _MIR_new_var_op (ctx, x),
+                                   MIR_new_int_op (ctx, TARGET_ROTATE_AMOUNT (width, c1)));
+  gen_add_insn_before (gen_ctx, insn, new_insn);
+  if (lse != NULL) add_ssa_edge (gen_ctx, lse->def, lse->def_op_num, new_insn->data, 2);
+  insn->ops[0].data = NULL;
+  change_ssa_edge_list_def (new_insn->ops[1].data, new_insn->data, 1, MIR_NON_VAR, MIR_NON_VAR);
+  ssa_delete_insn (gen_ctx, insn);
+  DEBUG (2, {
+    fprintf (debug_file, "      changing to ");
+    print_bb_insn (gen_ctx, new_insn->data, TRUE);
+  });
+  ssa_delete_insn_if_dead_p (gen_ctx, lsh->data);
+  ssa_delete_insn_if_dead_p (gen_ctx, ursh->data);
+  return new_insn->data;
+}
+#endif
+
 static void ssa_combine (gen_ctx_t gen_ctx) {  // tied reg, alias ???
   MIR_op_t temp_op;
   MIR_insn_t insn;
@@ -8228,6 +8311,13 @@ static void ssa_combine (gen_ctx_t gen_ctx) {  // tied reg, alias ???
         prev_bb_insn = DLIST_PREV (bb_insn_t, bb_insn);
         insn = bb_insn->insn;
       }
+#ifdef TARGET_ROTL64_UNSPEC
+      if ((new_bb_insn = combine_rotate (gen_ctx, bb_insn)) != NULL) {
+        bb_insn = new_bb_insn;
+        prev_bb_insn = DLIST_PREV (bb_insn_t, bb_insn);
+        insn = bb_insn->insn;
+      }
+#endif
       for (size_t i = 0; i < insn->nops; i++) {
         if (insn->ops[i].mode != MIR_OP_VAR_MEM) continue;
         /* Indexed mem that survived simplify (rare) keeps its index; folding

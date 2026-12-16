@@ -663,6 +663,10 @@ typedef struct label_ref label_ref_t;
 DEF_VARR (label_ref_t);
 
 #define MOVDQA_CODE 0
+#define ROTL64_CODE 1 /* unspec rotl64 res, x, c: ssa_combine's rotate idiom */
+#define ROTL32_CODE 2
+#define TARGET_ROTL64_UNSPEC ROTL64_CODE
+#define TARGET_ROTL32_UNSPEC ROTL32_CODE
 
 struct call_ref {
   MIR_item_t ref_func_item; /* func where the ref is located and referenced func */
@@ -1703,6 +1707,11 @@ static struct pattern patterns[] = {
   {MIR_UNSPEC, "c" STR_VAL (MOVDQA_CODE) " r r", "66 Y 0F 6F r1 R2", 0},  /* movdqa r0,r1 */
   {MIR_UNSPEC, "c" STR_VAL (MOVDQA_CODE) " r md", "66 Y 0F 6F r1 m2", 0}, /* movdqa r0,m128 */
   {MIR_UNSPEC, "c" STR_VAL (MOVDQA_CODE) " md r", "66 Y 0F 7F r2 m1", 0}, /* movdqa m128,r0 */
+  /* rotates: the mov is dropped when r1 and r2 get one register */
+  {MIR_UNSPEC, "c" STR_VAL (ROTL64_CODE) " r 1 i0", "X C1 /0 R1 i3", 0},           /* rol r1,i3 */
+  {MIR_UNSPEC, "c" STR_VAL (ROTL64_CODE) " r r i0", "X 8B r1 R2; X C1 /0 R1 i3", 0}, /* mov;rol */
+  {MIR_UNSPEC, "c" STR_VAL (ROTL32_CODE) " r 1 i0", "Y C1 /0 R1 i3", 0},           /* roll r1,i3 */
+  {MIR_UNSPEC, "c" STR_VAL (ROTL32_CODE) " r r i0", "Y 8B r1 R2; Y C1 /0 R1 i3", 0}, /* mov;roll */
 
   {MIR_EXT8, "r r", "X 0F BE r0 R1", 0},    /* movsx r0,r1 */
   {MIR_EXT8, "r m0", "X 0F BE r0 m1", 0},   /* movsx r0,m1 */
@@ -3616,6 +3625,10 @@ static void target_init (gen_ctx_t gen_ctx) {
   MIR_type_t res = MIR_T_D;
   MIR_var_t args[] = {{MIR_T_D, "src", 0}};
   _MIR_register_unspec_insn (gen_ctx->ctx, MOVDQA_CODE, "movdqa", 1, &res, 1, FALSE, args);
+  MIR_type_t rot_res = MIR_T_I64;
+  MIR_var_t rot_args[] = {{MIR_T_I64, "x", 0}, {MIR_T_I64, "c", 0}};
+  _MIR_register_unspec_insn (gen_ctx->ctx, ROTL64_CODE, "rotl64", 1, &rot_res, 2, FALSE, rot_args);
+  _MIR_register_unspec_insn (gen_ctx->ctx, ROTL32_CODE, "rotl32", 1, &rot_res, 2, FALSE, rot_args);
   patterns_init (gen_ctx);
   temp_jump = MIR_new_insn (ctx, MIR_JMP, MIR_new_label_op (ctx, NULL));
   temp_jump_pat_ind = find_insn_pattern (gen_ctx, temp_jump, NULL);

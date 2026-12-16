@@ -1335,6 +1335,14 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
   gen_add_insn_before (gen_ctx, anchor, new_insn); /* sp = r10 + (frame_size|t) */
 }
 
+/* unspec rotr64/rotr32 res, x, s: ror (extr) by an immediate, made by
+   ssa_combine from the rotate idiom; it gives W - c for a left rotate by c. */
+#define ROTR64_CODE 0 /* the "c0" / "c1" patterns below */
+#define ROTR32_CODE 1
+#define TARGET_ROTL64_UNSPEC ROTR64_CODE
+#define TARGET_ROTL32_UNSPEC ROTR32_CODE
+#define TARGET_ROTATE_AMOUNT(width, c) ((width) - (c))
+
 struct pattern {
   MIR_insn_code_t code;
   /* Pattern elements:
@@ -1412,6 +1420,7 @@ struct pattern {
      T -- pc-relative address [5..23]
      i<one or two hex digits> -- shift value in [10..15]
      I<one or two hex digits> -- shift value in [16..21]
+     Y -- the 3rd operand (an unspec's immediate) in imms [10..15], e.g. extr/ror
   */
   const char *replacement;
 };
@@ -1875,6 +1884,8 @@ static const struct pattern patterns[] = {
   {MIR_URSHS, "r r r", "1ac02400:ffe0fc00 rd0 rn1 rm2"}, /* lsr Wd,Wn,Wm */
   {MIR_URSH, "r r SR", "d340fc00:ffc0fc00 rd0 rn1 S"},   /* lsr Rd,Rn,S */
   {MIR_URSHS, "r r Sr", "53007c00:ffc0fc00 rd0 rn1 S"},  /* lsr Wd,Wn,S */
+  {MIR_UNSPEC, "c0 r r SR", "93c00000:ffe00000 rd1 rn2 rm2 Y"}, /* ror Xd,Xn,#s */
+  {MIR_UNSPEC, "c1 r r Sr", "13800000:ffe00000 rd1 rn2 rm2 Y"}, /* ror Wd,Wn,#s */
 
   // ??? adding shift, negate, immediate
   {MIR_AND, "r r r", "8a000000:ffe0fc00 rd0 rn1 rm2"},   /* and Rd,Rn,Rm */
@@ -2114,6 +2125,12 @@ static int pattern_match_p (gen_ctx_t gen_ctx, const struct pattern *pat, MIR_in
     op = insn->ops[nop];
     switch (start_ch = *p) {
     case 'X': break;
+    case 'c': { /* unspec code: c<decimal> */
+      uint64_t v = 0;
+      while ('0' <= p[1] && p[1] <= '9') v = v * 10 + (uint64_t) (*++p - '0');
+      if ((op.mode != MIR_OP_INT && op.mode != MIR_OP_UINT) || op.u.u != v) return FALSE;
+      break;
+    }
     case 'r':
       if (op.mode != MIR_OP_VAR) return FALSE;
       break;
@@ -2542,6 +2559,11 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
         imms = read_hex (&p);
         break;
       }
+      case 'Y': /* extr/ror: imms[10..15] from the 3rd operand of an unspec (not a hex letter) */
+        op = insn->ops[3];
+        gen_assert ((op.mode == MIR_OP_INT || op.mode == MIR_OP_UINT) && op.u.i >= 0 && op.u.i < 64);
+        imms = (int) op.u.i;
+        break;
       case 'K': { /* KL, Kl: logical bitmask immediate */
         int flag;
 
@@ -3315,6 +3337,12 @@ static void target_init (gen_ctx_t gen_ctx) {
   VARR_CREATE (uint64_t, abs_address_locs, alloc, 0);
   VARR_CREATE (MIR_code_reloc_t, relocs, alloc, 0);
   VARR_CREATE (MIR_code_reloc_t, obj_relocs, alloc, 0);
+  {
+    MIR_type_t rot_res = MIR_T_I64;
+    MIR_var_t rot_args[] = {{MIR_T_I64, "x", 0}, {MIR_T_I64, "s", 0}};
+    _MIR_register_unspec_insn (ctx, ROTR64_CODE, "rotr64", 1, &rot_res, 2, FALSE, rot_args);
+    _MIR_register_unspec_insn (ctx, ROTR32_CODE, "rotr32", 1, &rot_res, 2, FALSE, rot_args);
+  }
   patterns_init (gen_ctx);
   temp_jump = MIR_new_insn (ctx, MIR_JMP, MIR_new_label_op (ctx, NULL));
   temp_jump_replacement = find_insn_pattern_replacement (gen_ctx, temp_jump);
