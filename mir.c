@@ -5587,9 +5587,22 @@ typedef enum {
    o operand is unsigned, signed, float, double, string, label, memory tokens
    o EOI, EOF - tokens for end of insn (optional for most insns) and end of file
    o TAG_SRCLOC is an optional source location annotation (v2+)
+
+   Insn codes are written as their enum values, so the reader must know
+   which numbering a file uses:
+   o v3: FABS and DABS follow LDNEG (added 2026-12-13).  A v2 file numbers
+     every insn after LDNEG two lower; read_insn_code_compat maps it.
+   Adding an insn anywhere but the end of the enum needs a new version
+   and a mapping here (see the note in mir.h).
 */
 
-static const int CURR_BIN_VERSION = 2;
+static const int CURR_BIN_VERSION = 3;
+
+/* The current insn code for CODE read from a version VERSION binary. */
+static MIR_insn_code_t read_insn_code_compat (int version, uint64_t code) {
+  if (version < 3 && code > (uint64_t) MIR_LDNEG) code += 2; /* FABS, DABS inserted */
+  return (MIR_insn_code_t) code;
+}
 
 DEF_VARR (MIR_str_t);
 DEF_VARR (uint64_t);
@@ -7078,7 +7091,7 @@ void MIR_read_with_func (MIR_context_t ctx, int (*const reader) (MIR_context_t))
       pending_src_col = (uint16_t) read_uint (ctx, "wrong srcloc col");
       goto read_after_labels; /* preserve any labels already collected */
     } else if (TAG_U0 <= tag && tag <= TAG_U8) { /* insn code */
-      MIR_insn_code_t insn_code = attr.u;
+      MIR_insn_code_t insn_code = read_insn_code_compat (version, attr.u);
       MIR_insn_t new_insn;
 
       /* Atomics (ALOAD..ACAS) are portable machine insns (ClassyC): they sit
