@@ -2885,11 +2885,20 @@ static void emit_tls_addr_native (gen_ctx_t gen_ctx, MIR_insn_t insn) {
    restored the caller's frame pointer, and read garbage.  A label restarts
    *PENDING, so a jump to it still reaches the start of a row.  Before the
    first line nothing is pending: the prologue keeps no row, and debuggers
-   take the first row as the end of the prologue. */
+   take the first row as the end of the prologue.  The exception is a store
+   (other than an outgoing stack argument): it saves a result of the statement
+   before, so it and the reloads feeding it stay in that statement's row (else
+   a breakpoint on the next line would stop before a variable is written). */
 static int line_map_started_p (gen_ctx_t gen_ctx) {
   MIR_func_t func = curr_func_item->u.func;
   return func->dbinfo != NULL && func->dbinfo->line_map != NULL
          && func->dbinfo->line_map->num_entries > 0;
+}
+
+static int result_store_p (MIR_insn_t insn) {
+  return (insn->code == MIR_MOV || insn->code == MIR_FMOV || insn->code == MIR_DMOV
+          || insn->code == MIR_LDMOV)
+         && insn->ops[0].mode == MIR_OP_VAR_MEM && insn->ops[0].u.var_mem.base != SP_HARD_REG;
 }
 
 static void record_line_map (gen_ctx_t gen_ctx, MIR_insn_t insn, size_t pc, size_t *pending) {
@@ -2897,7 +2906,10 @@ static void record_line_map (gen_ctx_t gen_ctx, MIR_insn_t insn, size_t pc, size
   MIR_line_map_t *lm;
   MIR_line_map_entry_t *e;
   if (insn->source_line == 0 || insn->source_file_id == 0) {
-    if (*pending == SIZE_MAX && line_map_started_p (gen_ctx)) *pending = pc;
+    if (result_store_p (insn))
+      *pending = SIZE_MAX;
+    else if (*pending == SIZE_MAX && line_map_started_p (gen_ctx))
+      *pending = pc;
     return;
   }
   if (*pending != SIZE_MAX) pc = *pending;

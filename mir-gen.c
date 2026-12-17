@@ -325,6 +325,10 @@ struct gen_ctx {
   bitmap_t addr_regs; /* regs in addr insns as 2nd op */
 #if !MIR_NO_DBINFO
   bitmap_t debug_home_regs; /* -g: source-named regs forced to a stack home */
+  bitmap_t debug_stale_regs; /* -g: source-named regs whose home misses writes */
+  bitmap_t debug_var_regs;   /* -g: the source-named regs of the current func */
+  bitmap_t debug_stale_frame; /* -g: indexes of frame dbvars that miss writes */
+  VARR (uint64_t) * debug_def_counts; /* -g: writes of each source-named reg on entry */
 #endif
   bitmap_t insn_to_consider, temp_bitmap, temp_bitmap2, temp_bitmap3;
   bitmap_t call_used_hard_regs[MIR_T_BOUND];
@@ -376,6 +380,10 @@ struct gen_ctx {
 #define addr_regs gen_ctx->addr_regs
 #if !MIR_NO_DBINFO
 #define debug_home_regs gen_ctx->debug_home_regs
+#define debug_stale_regs gen_ctx->debug_stale_regs
+#define debug_var_regs gen_ctx->debug_var_regs
+#define debug_stale_frame gen_ctx->debug_stale_frame
+#define debug_def_counts gen_ctx->debug_def_counts
 #endif
 #define insn_to_consider gen_ctx->insn_to_consider
 #define temp_bitmap gen_ctx->temp_bitmap
@@ -7089,6 +7097,10 @@ static void calculate_mem_live_info (gen_ctx_t gen_ctx) {
   });
 }
 
+#if !MIR_NO_DBINFO
+static void debug_note_dead_store (gen_ctx_t gen_ctx, MIR_insn_t insn);
+#endif
+
 static void dse (gen_ctx_t gen_ctx) {
   MIR_insn_t insn;
   uint32_t nloc;
@@ -7115,6 +7127,9 @@ static void dse (gen_ctx_t gen_ctx) {
               fprintf (debug_file, "Removing dead store ");
               print_bb_insn (gen_ctx, bb_insn, FALSE);
             });
+#if !MIR_NO_DBINFO
+            debug_note_dead_store (gen_ctx, insn);
+#endif
             ssa_delete_insn (gen_ctx, insn);
             dead_stores_num++;
           }
@@ -9366,15 +9381,27 @@ static int var_conflict_p (gen_ctx_t gen_ctx, MIR_reg_t var1, MIR_reg_t var2) {
   return FALSE;
 }
 
+#if !MIR_NO_DBINFO
+static MIR_reg_t debug_source_reg (gen_ctx_t gen_ctx, MIR_reg_t reg);
+#endif
+
 /* Merge two sets of coalesced regs given correspondingly by regs REG1 and REG2.  */
 static void merge_regs (gen_ctx_t gen_ctx, MIR_reg_t reg1, MIR_reg_t reg2) {
   MIR_reg_t reg, first, first2, last, next, temp;
 
   first = VARR_GET (MIR_reg_t, first_coalesced_reg, reg1);
   if ((first2 = VARR_GET (MIR_reg_t, first_coalesced_reg, reg2)) == first) return;
-  if (MIR_reg_hard_reg_name (gen_ctx->ctx, first2 - MAX_HARD_REG, curr_func_item->u.func) != NULL
-      || (MIR_reg_hard_reg_name (gen_ctx->ctx, first - MAX_HARD_REG, curr_func_item->u.func) == NULL
-          && first2 < first)) {
+  int hard_p = MIR_reg_hard_reg_name (gen_ctx->ctx, first - MAX_HARD_REG, curr_func_item->u.func) != NULL;
+  int hard2_p = MIR_reg_hard_reg_name (gen_ctx->ctx, first2 - MAX_HARD_REG, curr_func_item->u.func) != NULL;
+  int swap_p = hard2_p || (!hard_p && first2 < first);
+#if !MIR_NO_DBINFO
+  /* -g: name the merged set after a source variable, so the variable's
+     debugger home keeps tracking it (see setup_debug_stale_regs). */
+  if (!hard_p && !hard2_p
+      && bitmap_bit_p (debug_var_regs, first) != bitmap_bit_p (debug_var_regs, first2))
+    swap_p = bitmap_bit_p (debug_var_regs, first2);
+#endif
+  if (swap_p) {
     SWAP (first, first2, temp);
     SWAP (reg1, reg2, temp);
   }
@@ -9490,6 +9517,12 @@ static void coalesce (gen_ctx_t gen_ctx) {
     if ((first_reg = VARR_GET (MIR_reg_t, first_coalesced_reg, reg)) == reg) continue;
     reg_infos[first_reg].freq += reg_infos[reg].freq;
     reg_infos[reg].freq = 0;
+#if !MIR_NO_DBINFO
+    /* A source variable, or one of its SSA versions, merged into a set named
+       after another reg: the variable's own home misses those writes. */
+    MIR_reg_t src = debug_source_reg (gen_ctx, reg);
+    if (src != MIR_NON_VAR && src != first_reg) bitmap_set_bit_p (debug_stale_regs, src);
+#endif
   }
   for (size_t i = 0; i < VARR_LENGTH (mv_t, moves); i++) {
     mv = VARR_GET (mv_t, moves, i);
@@ -10643,7 +10676,12 @@ static void collect_remat_consts (gen_ctx_t gen_ctx) {
     if (insn->code == MIR_MOV && insn->ops[0].mode == MIR_OP_VAR
         && (insn->ops[1].mode == MIR_OP_INT || insn->ops[1].mode == MIR_OP_UINT)) {
       reg = insn->ops[0].u.var;
-      if (reg > MAX_HARD_REG && reg <= max_var) {
+      if (reg > MAX_HARD_REG && reg <= max_var
+#if !MIR_NO_DBINFO
+          /* -g: a debugger reads the variable from its home; keep the store */
+          && !bitmap_bit_p (debug_home_regs, reg)
+#endif
+      ) {
         if (bitmap_bit_p (remat_const_regs, reg)) { /* second const def */
           bitmap_clear_bit_p (remat_const_regs, reg);
           bitmap_set_bit_p (remat_killed, reg);
@@ -12236,12 +12274,173 @@ static MIR_reg_t gen_safe_reg_lookup (MIR_context_t ctx, MIR_func_t func, const 
    variable's MIR register so assign() gives it a dedicated stack home.  This
    keeps the variable at a stable, debugger-addressable location instead of an
    ephemeral hard register. */
+/* Length of NAME's source part: the SSA pass names later definitions of a
+   variable NAME@<n>, and conventional-SSA copies append %<n>. */
+static size_t debug_base_name_len (const char *name) {
+  size_t len = strcspn (name, "@%");
+  return name[len] == '\0' ? len : (name[len + 1] >= '0' && name[len + 1] <= '9' ? len : strlen (name));
+}
+
+/* -g, start of a function's register work: note its source-named registers
+   (coalescing prefers them as the name of a merged set) and forget the stale
+   marks of the previous function. */
+static void debug_count_defs (gen_ctx_t gen_ctx, int sign);
+
+/* The register holding the base of the front end's frame area ("fp", see
+   classyc's FP_NAME), when FUNC has variables there; else MIR_NON_VAR.  Those
+   variables are found through it, so under -g it gets a home like a named
+   variable: in a hard register it could be reused once its last use is past,
+   or clobbered by a call. */
+static MIR_reg_t debug_frame_base_reg (gen_ctx_t gen_ctx) {
+  MIR_func_t func = curr_func_item->u.func;
+  if (func->dbinfo == NULL) return MIR_NON_VAR;
+  for (uint32_t k = 0; k < func->dbinfo->num_vars; k++)
+    if (func->dbinfo->vars[k].loc_kind == MIR_DBLOC_FRAME) {
+      MIR_reg_t reg = gen_safe_reg_lookup (gen_ctx->ctx, func, "fp");
+      return reg == MIR_NON_VAR ? MIR_NON_VAR : reg + MAX_HARD_REG;
+    }
+  return MIR_NON_VAR;
+}
+
+static void setup_debug_var_regs (gen_ctx_t gen_ctx) {
+  MIR_context_t ctx = gen_ctx->ctx;
+  MIR_func_t func = curr_func_item->u.func;
+  bitmap_clear (debug_stale_regs);
+  bitmap_clear (debug_var_regs);
+  bitmap_clear (debug_stale_frame);
+  if (func->dbinfo == NULL) return;
+  for (uint32_t k = 0; k < func->dbinfo->num_vars; k++) {
+    if (func->dbinfo->vars[k].loc_kind != MIR_DBLOC_REG) continue;
+    MIR_reg_t reg = gen_safe_reg_lookup (ctx, func, func->dbinfo->vars[k].loc.reg_name);
+    if (reg != MIR_NON_VAR) bitmap_set_bit_p (debug_var_regs, reg + MAX_HARD_REG);
+  }
+  MIR_reg_t fp = debug_frame_base_reg (gen_ctx);
+  if (fp != MIR_NON_VAR) bitmap_set_bit_p (debug_var_regs, fp);
+  VARR_TRUNC (uint64_t, debug_def_counts, 0);
+  if (optimize_level >= 2) debug_count_defs (gen_ctx, 1);
+}
+
+/* The source-named register REG is, or is an SSA version of; MIR_NON_VAR if
+   none. */
+static MIR_reg_t debug_source_reg (gen_ctx_t gen_ctx, MIR_reg_t reg) {
+  MIR_context_t ctx = gen_ctx->ctx;
+  MIR_func_t func = curr_func_item->u.func;
+  size_t nel;
+  bitmap_iterator_t bi;
+  if (reg <= MAX_HARD_REG) return MIR_NON_VAR;
+  if (bitmap_bit_p (debug_var_regs, reg)) return reg;
+  const char *name = MIR_reg_name (ctx, reg - MAX_HARD_REG, func);
+  size_t len = debug_base_name_len (name);
+  if (name[len] == '\0') return MIR_NON_VAR;
+  FOREACH_BITMAP_BIT (bi, debug_var_regs, nel) {
+    const char *vname = MIR_reg_name (ctx, (MIR_reg_t) nel - MAX_HARD_REG, func);
+    if (strlen (vname) == len && strncmp (vname, name, len) == 0) return (MIR_reg_t) nel;
+  }
+  return MIR_NON_VAR;
+}
+
+/* Add (SIGN 1) or subtract (-1) the writes of each source-named register,
+   its SSA versions included, to debug_def_counts. */
+static void debug_count_defs (gen_ctx_t gen_ctx, int sign) {
+  MIR_context_t ctx = gen_ctx->ctx;
+  MIR_func_t func = curr_func_item->u.func;
+  if (bitmap_empty_p (debug_var_regs)) return;
+  for (MIR_insn_t insn = DLIST_HEAD (MIR_insn_t, func->insns); insn != NULL;
+       insn = DLIST_NEXT (MIR_insn_t, insn))
+    for (size_t i = 0; i < insn->nops; i++) {
+      int out_p;
+      MIR_op_t *op = &insn->ops[i];
+      if (op->mode != MIR_OP_VAR || op->u.var <= MAX_HARD_REG) continue;
+      MIR_insn_op_mode (ctx, insn, i, &out_p);
+      if (!out_p) continue;
+      MIR_reg_t src = debug_source_reg (gen_ctx, op->u.var);
+      if (src == MIR_NON_VAR) continue;
+      while (VARR_LENGTH (uint64_t, debug_def_counts) <= src) VARR_PUSH (uint64_t, debug_def_counts, 0);
+      VARR_SET (uint64_t, debug_def_counts, src, VARR_GET (uint64_t, debug_def_counts, src) + sign);
+    }
+}
+
+/* DSE is deleting store INSN.  If it wrote the front end's frame area, the
+   variable there (the one at the greatest offset not above the store's) no
+   longer holds what the program put in it: mark it stale.  A store into the
+   area at an unknown offset marks every frame variable. */
+static void debug_note_dead_store (gen_ctx_t gen_ctx, MIR_insn_t insn) {
+  MIR_func_t func = curr_func_item->u.func;
+  MIR_reg_t fp = debug_frame_base_reg (gen_ctx);
+  uint32_t nloc = insn->ops[0].u.var_mem.nloc;
+  if (fp == MIR_NON_VAR || nloc == 0) return;
+  mem_attr_t *ma = &VARR_ADDR (mem_attr_t, mem_attrs)[nloc];
+  if (!(ma->alloca_flag & (MAY_ALLOCA | MUST_ALLOCA))) return;
+  int known_p = ma->disp_def_p && ma->def_insn != NULL && ma->def_insn->code == MIR_ALLOCA
+                && ma->def_insn->ops[0].mode == MIR_OP_VAR
+                && debug_source_reg (gen_ctx, ma->def_insn->ops[0].u.var) == fp;
+  int best = -1;
+  for (uint32_t k = 0; k < func->dbinfo->num_vars; k++) {
+    MIR_dbvar_t *v = &func->dbinfo->vars[k];
+    if (v->loc_kind != MIR_DBLOC_FRAME) continue;
+    if (!known_p)
+      bitmap_set_bit_p (debug_stale_frame, k);
+    else if (v->loc.frame_offset <= ma->disp
+             && (best < 0 || v->loc.frame_offset > func->dbinfo->vars[best].loc.frame_offset))
+      best = (int) k;
+  }
+  if (best >= 0) bitmap_set_bit_p (debug_stale_frame, (size_t) best);
+}
+
+/* -O2 rewrites a source variable's later definitions into new registers (and
+   copy propagation, coalescing and DCE can drop its own register's writes), so
+   its stack home stops tracking the variable: gdb would print a stale value.
+   Until variable locations become DWARF location lists, mark such variables
+   stale so they get no location and gdb says <optimized out>.  A variable
+   stays trusted when its own register is still written (or is a parameter),
+   no renamed version of it survives, and coalescing merged none of it into a
+   set named after another register (marked in coalesce). */
+static void setup_debug_stale_regs (gen_ctx_t gen_ctx) {
+  MIR_context_t ctx = gen_ctx->ctx;
+  MIR_func_t func = curr_func_item->u.func;
+  bitmap_t written = temp_bitmap;
+  size_t nel;
+  bitmap_iterator_t bi;
+
+  if (optimize_level < 2 || bitmap_empty_p (debug_var_regs)) return;
+  bitmap_clear (written);
+  /* Take away the writes of each register itself that are left (a version
+     left over makes the variable stale anyway): fewer writes than on entry
+     means optimization removed some, and the home misses those values. */
+  for (MIR_insn_t insn = DLIST_HEAD (MIR_insn_t, func->insns); insn != NULL;
+       insn = DLIST_NEXT (MIR_insn_t, insn)) {
+    for (size_t i = 0; i < insn->nops; i++) {
+      int out_p;
+      MIR_op_t *op = &insn->ops[i];
+      if (op->mode != MIR_OP_VAR || op->u.var <= MAX_HARD_REG) continue;
+      MIR_insn_op_mode (ctx, insn, i, &out_p);
+      if (out_p) bitmap_set_bit_p (written, op->u.var);
+      MIR_reg_t src = debug_source_reg (gen_ctx, op->u.var);
+      if (src != MIR_NON_VAR && src != op->u.var) bitmap_set_bit_p (debug_stale_regs, src);
+      if (out_p && src == op->u.var && src < VARR_LENGTH (uint64_t, debug_def_counts))
+        VARR_SET (uint64_t, debug_def_counts, src, VARR_GET (uint64_t, debug_def_counts, src) - 1);
+    }
+  }
+  FOREACH_BITMAP_BIT (bi, debug_var_regs, nel) {
+    MIR_reg_t reg = (MIR_reg_t) nel;
+    const char *name = MIR_reg_name (ctx, reg - MAX_HARD_REG, func);
+    int arg_p = FALSE;
+    for (uint32_t j = 0; j < func->nargs && !arg_p; j++)
+      arg_p = strcmp (VARR_GET (MIR_var_t, func->vars, j).name, name) == 0;
+    if ((!arg_p && !bitmap_bit_p (written, reg))
+        || (reg < VARR_LENGTH (uint64_t, debug_def_counts)
+            && (int64_t) VARR_GET (uint64_t, debug_def_counts, reg) > 0))
+      bitmap_set_bit_p (debug_stale_regs, reg);
+  }
+}
+
 static void setup_debug_home_regs (gen_ctx_t gen_ctx) {
   MIR_context_t ctx = gen_ctx->ctx;
   MIR_func_t func = curr_func_item->u.func;
   bitmap_clear (debug_home_regs);
   if (func->dbinfo == NULL || func->dbinfo->num_vars == 0) return;
   MIR_reg_t max_var = get_max_var (gen_ctx);
+  setup_debug_stale_regs (gen_ctx);
   for (uint32_t i = 0; i < func->dbinfo->num_vars; i++) {
     MIR_dbvar_t *v = &func->dbinfo->vars[i];
     if (v->loc_kind != MIR_DBLOC_REG) continue;
@@ -12251,8 +12450,14 @@ static void setup_debug_home_regs (gen_ctx_t gen_ctx) {
     if (reg > max_var) continue;
     /* Do not override regs tied to a fixed hard register. */
     if (bitmap_bit_p (tied_regs, reg)) continue;
+    /* No home for a variable whose location will be dropped anyway. */
+    if (bitmap_bit_p (debug_stale_regs, reg)) continue;
     bitmap_set_bit_p (debug_home_regs, reg);
   }
+  MIR_reg_t fp = debug_frame_base_reg (gen_ctx);
+  if (fp != MIR_NON_VAR && fp <= max_var && !bitmap_bit_p (tied_regs, fp)
+      && !bitmap_bit_p (debug_stale_regs, fp))
+    bitmap_set_bit_p (debug_home_regs, fp);
 }
 
 /* target_dwarf_reg_num: maps a MIR hard register to its DWARF register number
@@ -12284,7 +12489,8 @@ static void record_dbvar_locations (gen_ctx_t gen_ctx) {
   MIR_type_t fp_type = MIR_T_I64;
   {
     MIR_reg_t fpreg = gen_safe_reg_lookup (ctx, func, "fp");
-    if (fpreg != MIR_NON_VAR && (fpreg += MAX_HARD_REG) <= max_var) {
+    if (fpreg != MIR_NON_VAR && (fpreg += MAX_HARD_REG) <= max_var
+        && !bitmap_bit_p (debug_stale_regs, fpreg)) {
       fp_loc = VARR_GET (MIR_reg_t, reg_renumber, fpreg);
       fp_type = MIR_reg_type (ctx, fpreg - MAX_HARD_REG, func);
     }
@@ -12297,7 +12503,7 @@ static void record_dbvar_locations (gen_ctx_t gen_ctx) {
       MIR_reg_t reg = gen_safe_reg_lookup (ctx, func, v->loc.reg_name);
       if (reg == MIR_NON_VAR) continue;
       reg += MAX_HARD_REG;
-      if (reg > max_var) continue;
+      if (reg > max_var || bitmap_bit_p (debug_stale_regs, reg)) continue;
       MIR_reg_t loc = VARR_GET (MIR_reg_t, reg_renumber, reg);
       if (loc == MIR_NON_VAR) continue; /* unallocated (e.g. never used) */
       MIR_type_t type = MIR_reg_type (ctx, reg - MAX_HARD_REG, func);
@@ -12314,26 +12520,21 @@ static void record_dbvar_locations (gen_ctx_t gen_ctx) {
         v->mach_offset = (int32_t) offset;
       }
     } else if (v->loc_kind == MIR_DBLOC_FRAME) {
-      /* Address = value-of(fp) + frame_offset.  fp may be in a hard register
-         (then the variable is at [fp_reg + off]) or spilled to a stack slot
-         (then it is at [[rbp + slot] + off], needing a deref). */
-      if (fp_loc == MIR_NON_VAR) continue; /* leave fbreg fallback to b2obj */
-      if (fp_loc <= MAX_HARD_REG) {
-        int dwarf = target_dwarf_reg_num (fp_loc);
-        if (dwarf < 0) continue;
-        v->mach_kind = MIR_DBMACH_MEM;
-        v->mach_reg = (uint16_t) dwarf;
-        v->mach_offset = (int32_t) v->loc.frame_offset;
-      } else {
-        MIR_disp_t slot_off
-          = target_get_stack_slot_offset (gen_ctx, fp_type, fp_loc - MAX_HARD_REG - 1);
-        if (base_dwarf_reg < 0) continue;
-        v->mach_kind = MIR_DBMACH_MEM;
-        v->mach_reg = (uint16_t) base_dwarf_reg;
-        v->mach_offset = (int32_t) slot_off;
-        v->mach_deref = 1;
-        v->mach_offset2 = (int32_t) v->loc.frame_offset;
-      }
+      /* Address = value-of(fp) + frame_offset.  fp has a debug home (see
+         setup_debug_home_regs), so the variable is at [[base + slot] + off].
+         fp in a hard register (no home: tied, or stale) could be reused after
+         its last use or clobbered by a call, so then there is no location and
+         the debugger says <optimized out>. */
+      if (fp_loc == MIR_NON_VAR || fp_loc <= MAX_HARD_REG || base_dwarf_reg < 0
+          || bitmap_bit_p (debug_stale_frame, i))
+        continue;
+      MIR_disp_t slot_off
+        = target_get_stack_slot_offset (gen_ctx, fp_type, fp_loc - MAX_HARD_REG - 1);
+      v->mach_kind = MIR_DBMACH_MEM;
+      v->mach_reg = (uint16_t) base_dwarf_reg;
+      v->mach_offset = (int32_t) slot_off;
+      v->mach_deref = 1;
+      v->mach_offset2 = (int32_t) v->loc.frame_offset;
     }
   }
 }
@@ -12439,6 +12640,9 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
     gen_profile_mark ("O2.clone_bbs", _pt);
     gen_profile_ir_size (gen_ctx, "clone_bbs");
   }
+#if !MIR_NO_DBINFO
+  setup_debug_var_regs (gen_ctx);
+#endif
   if (optimize_level >= 2) {
     double _pt = real_usec_time ();
     build_ssa (gen_ctx, !addr_insn_p);
@@ -12463,7 +12667,13 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
     undo_build_ssa (gen_ctx);
     gen_profile_mark ("O2.undo_ssa(addr)", _pt);
     _pt = real_usec_time ();
+#if !MIR_NO_DBINFO
+    debug_count_defs (gen_ctx, -1); /* cloning copies writes: count the copies */
+#endif
     if (!gen_skip_p_1 (gen_ctx, "clone_bbs")) clone_bbs (gen_ctx);
+#if !MIR_NO_DBINFO
+    debug_count_defs (gen_ctx, 1);
+#endif
     gen_profile_mark ("O2.clone_bbs(addr)", _pt);
     gen_profile_ir_size (gen_ctx, "clone_bbs(addr)");
     _pt = real_usec_time ();
@@ -12966,6 +13176,10 @@ void MIR_gen_init (MIR_context_t ctx) {
   addr_regs = bitmap_create2 (alloc, 256);
 #if !MIR_NO_DBINFO
   debug_home_regs = bitmap_create2 (alloc, 256);
+  debug_stale_regs = bitmap_create2 (alloc, 256);
+  debug_var_regs = bitmap_create2 (alloc, 256);
+  debug_stale_frame = bitmap_create2 (alloc, 64);
+  VARR_CREATE (uint64_t, debug_def_counts, alloc, 256);
 #endif
   insn_to_consider = bitmap_create2 (alloc, 1024);
   func_used_hard_regs = bitmap_create2 (alloc, MAX_HARD_REG + 1);
@@ -12993,6 +13207,10 @@ void MIR_gen_finish (MIR_context_t ctx) {
   bitmap_destroy (addr_regs);
 #if !MIR_NO_DBINFO
   bitmap_destroy (debug_home_regs);
+  bitmap_destroy (debug_stale_regs);
+  bitmap_destroy (debug_var_regs);
+  bitmap_destroy (debug_stale_frame);
+  VARR_DESTROY (uint64_t, debug_def_counts);
 #endif
   bitmap_destroy (insn_to_consider);
   bitmap_destroy (func_used_hard_regs);
