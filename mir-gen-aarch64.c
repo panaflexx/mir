@@ -130,6 +130,17 @@ static MIR_reg_t target_get_stack_slot_base_reg (gen_ctx_t gen_ctx MIR_UNUSED) {
   return FP_HARD_REG;
 }
 
+#if !MIR_NO_DBINFO
+/* Map a MIR hard register to its AArch64 DWARF register number (DWARF for the
+   Arm 64-bit Architecture): x0-x30 are 0-30, sp is 31, v0-v31 are 64-95.  MIR
+   numbers r0-r30, sp, then v0-v31, so the integer half maps directly. */
+static int target_dwarf_reg_num (MIR_reg_t hard_reg) {
+  if (hard_reg <= SP_HARD_REG) return (int) hard_reg;
+  if (hard_reg >= V0_HARD_REG && hard_reg <= V31_HARD_REG) return 64 + (int) (hard_reg - V0_HARD_REG);
+  return -1;
+}
+#endif
+
 static int target_valid_mem_offset_p (gen_ctx_t gen_ctx, MIR_type_t type, MIR_disp_t offset);
 
 static MIR_op_t new_mem_op (gen_ctx_t gen_ctx, MIR_insn_t anchor, MIR_type_t type, MIR_disp_t disp,
@@ -2864,12 +2875,33 @@ static void emit_tls_addr_native (gen_ctx_t gen_ctx, MIR_insn_t insn) {
 
 #if !MIR_NO_DBINFO
 /* PC offset -> source line (MIR_dbinfo line_map, as in mir-gen-x86_64.c):
-   one entry where the line changes, for stack traces and AOT .debug_line. */
-static void record_line_map (gen_ctx_t gen_ctx, MIR_insn_t insn, size_t pc) {
+   one entry where the line changes, for stack traces and AOT .debug_line.
+
+   Insns the generator adds (spill loads, argument extensions, the epilogue
+   before a ret) have no source line.  Once the body has begun, they belong to
+   the statement they serve, the next insn with a line: *PENDING holds where
+   they started, and that line's entry starts there.  Otherwise a debugger
+   stopping on `return x;` would land on the ret, after the epilogue has
+   restored the caller's frame pointer, and read garbage.  A label restarts
+   *PENDING, so a jump to it still reaches the start of a row.  Before the
+   first line nothing is pending: the prologue keeps no row, and debuggers
+   take the first row as the end of the prologue. */
+static int line_map_started_p (gen_ctx_t gen_ctx) {
+  MIR_func_t func = curr_func_item->u.func;
+  return func->dbinfo != NULL && func->dbinfo->line_map != NULL
+         && func->dbinfo->line_map->num_entries > 0;
+}
+
+static void record_line_map (gen_ctx_t gen_ctx, MIR_insn_t insn, size_t pc, size_t *pending) {
   MIR_func_t func = curr_func_item->u.func;
   MIR_line_map_t *lm;
   MIR_line_map_entry_t *e;
-  if (insn->source_line == 0 || insn->source_file_id == 0) return;
+  if (insn->source_line == 0 || insn->source_file_id == 0) {
+    if (*pending == SIZE_MAX && line_map_started_p (gen_ctx)) *pending = pc;
+    return;
+  }
+  if (*pending != SIZE_MAX) pc = *pending;
+  *pending = SIZE_MAX;
   if (func->dbinfo == NULL) {
     func->dbinfo = malloc (sizeof (MIR_dbinfo_t));
     func->dbinfo->num_vars = 0;
@@ -2982,13 +3014,19 @@ static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
       func->dbinfo->line_map->num_entries = 0; /* re-translation starts over */
   }
 #endif
+#if !MIR_NO_DBINFO
+  size_t line_pending = SIZE_MAX; /* see record_line_map */
+#endif
   for (insn = DLIST_HEAD (MIR_insn_t, curr_func_item->u.func->insns); insn != NULL;
        insn = DLIST_NEXT (MIR_insn_t, insn)) {
     if (insn->code == MIR_LABEL) {
       set_label_disp (gen_ctx, insn, VARR_LENGTH (uint8_t, result_code));
+#if !MIR_NO_DBINFO
+      if (line_map_started_p (gen_ctx)) line_pending = VARR_LENGTH (uint8_t, result_code);
+#endif
     } else if (insn->code != MIR_USE) {
 #if !MIR_NO_DBINFO
-      record_line_map (gen_ctx, insn, VARR_LENGTH (uint8_t, result_code));
+      record_line_map (gen_ctx, insn, VARR_LENGTH (uint8_t, result_code), &line_pending);
 #endif
       /* Exact IEEE-754 ARM64 FP branch negation & branchless fcsel:
          ARM64 fcmpe sets NZCV=0011 on NaN, so b.le/b.lt/b.ne/b.eq are the
