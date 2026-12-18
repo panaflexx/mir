@@ -301,6 +301,7 @@ DEF_VARR (spot_attr_t);
 DEF_VARR (MIR_op_t);
 DEF_VARR (MIR_insn_t);
 DEF_VARR (uint8_t);
+DEF_VARR (uint32_t);
 DEF_VARR (uint64_t);
 
 struct gen_ctx {
@@ -329,6 +330,7 @@ struct gen_ctx {
   bitmap_t debug_var_regs;   /* -g: the source-named regs of the current func */
   bitmap_t debug_stale_frame; /* -g: indexes of frame dbvars that miss writes */
   VARR (uint64_t) * debug_def_counts; /* -g: writes of each source-named reg on entry */
+  VARR (uint32_t) * debug_source_reg_cache; /* -g: reg -> source reg, MAX_HARD_REG = none */
 #endif
   bitmap_t insn_to_consider, temp_bitmap, temp_bitmap2, temp_bitmap3;
   bitmap_t call_used_hard_regs[MIR_T_BOUND];
@@ -384,6 +386,7 @@ struct gen_ctx {
 #define debug_var_regs gen_ctx->debug_var_regs
 #define debug_stale_frame gen_ctx->debug_stale_frame
 #define debug_def_counts gen_ctx->debug_def_counts
+#define debug_source_reg_cache gen_ctx->debug_source_reg_cache
 #endif
 #define insn_to_consider gen_ctx->insn_to_consider
 #define temp_bitmap gen_ctx->temp_bitmap
@@ -8272,7 +8275,7 @@ static bb_insn_t combine_rotate (gen_ctx_t gen_ctx, bb_insn_t bb_insn) {
     if (rotate_half_p (gen_ctx, &insn->ops[i], lsh_code, &lsh, &c1)
         && rotate_half_p (gen_ctx, &insn->ops[3 - i], ursh_code, &ursh, &c2))
       break;
-  if (i > 2 || c1 <= 0 || c1 >= width || c1 + c2 != width) return NULL;
+  if (i > 2 || c1 <= 0 || c1 >= width || c2 != width - c1) return NULL;
   /* the same value shifted both ways: one SSA var, not a fixed hard reg */
   x = lsh->ops[1].u.var;
   if (ursh->ops[1].u.var != x || x <= MAX_HARD_REG
@@ -12317,6 +12320,7 @@ static void setup_debug_var_regs (gen_ctx_t gen_ctx) {
   MIR_reg_t fp = debug_frame_base_reg (gen_ctx);
   if (fp != MIR_NON_VAR) bitmap_set_bit_p (debug_var_regs, fp);
   VARR_TRUNC (uint64_t, debug_def_counts, 0);
+  VARR_TRUNC (uint32_t, debug_source_reg_cache, 0);
   if (optimize_level >= 2) debug_count_defs (gen_ctx, 1);
 }
 
@@ -12325,18 +12329,32 @@ static void setup_debug_var_regs (gen_ctx_t gen_ctx) {
 static MIR_reg_t debug_source_reg (gen_ctx_t gen_ctx, MIR_reg_t reg) {
   MIR_context_t ctx = gen_ctx->ctx;
   MIR_func_t func = curr_func_item->u.func;
+  MIR_reg_t src = MIR_NON_VAR;
   size_t nel;
   bitmap_iterator_t bi;
   if (reg <= MAX_HARD_REG) return MIR_NON_VAR;
-  if (bitmap_bit_p (debug_var_regs, reg)) return reg;
-  const char *name = MIR_reg_name (ctx, reg - MAX_HARD_REG, func);
-  size_t len = debug_base_name_len (name);
-  if (name[len] == '\0') return MIR_NON_VAR;
-  FOREACH_BITMAP_BIT (bi, debug_var_regs, nel) {
-    const char *vname = MIR_reg_name (ctx, (MIR_reg_t) nel - MAX_HARD_REG, func);
-    if (strlen (vname) == len && strncmp (vname, name, len) == 0) return (MIR_reg_t) nel;
+  while (VARR_LENGTH (uint32_t, debug_source_reg_cache) <= reg)
+    VARR_PUSH (uint32_t, debug_source_reg_cache, MIR_NON_VAR);
+  MIR_reg_t cached = VARR_GET (uint32_t, debug_source_reg_cache, reg);
+  if (cached == MAX_HARD_REG) return MIR_NON_VAR;
+  if (cached != MIR_NON_VAR) return cached;
+  if (bitmap_bit_p (debug_var_regs, reg)) {
+    src = reg;
+  } else {
+    const char *name = MIR_reg_name (ctx, reg - MAX_HARD_REG, func);
+    size_t len = debug_base_name_len (name);
+    if (name[len] != '\0') {
+      FOREACH_BITMAP_BIT (bi, debug_var_regs, nel) {
+        const char *vname = MIR_reg_name (ctx, (MIR_reg_t) nel - MAX_HARD_REG, func);
+        if (strlen (vname) == len && strncmp (vname, name, len) == 0) {
+          src = (MIR_reg_t) nel;
+          break;
+        }
+      }
+    }
   }
-  return MIR_NON_VAR;
+  VARR_SET (uint32_t, debug_source_reg_cache, reg, src == MIR_NON_VAR ? MAX_HARD_REG : src);
+  return src;
 }
 
 /* Add (SIGN 1) or subtract (-1) the writes of each source-named register,
@@ -12362,13 +12380,20 @@ static void debug_count_defs (gen_ctx_t gen_ctx, int sign) {
 
 /* DSE is deleting store INSN.  If it wrote the front end's frame area, the
    variable there (the one at the greatest offset not above the store's) no
-   longer holds what the program put in it: mark it stale.  A store into the
-   area at an unknown offset marks every frame variable. */
+   longer holds what the program put in it: mark it stale.  A later surviving
+   store supplies the value instead, and a store beyond the variable's size is
+   compiler scratch.  A store into the area at an unknown offset marks every
+   frame variable. */
 static void debug_note_dead_store (gen_ctx_t gen_ctx, MIR_insn_t insn) {
   MIR_func_t func = curr_func_item->u.func;
   MIR_reg_t fp = debug_frame_base_reg (gen_ctx);
   uint32_t nloc = insn->ops[0].u.var_mem.nloc;
   if (fp == MIR_NON_VAR || nloc == 0) return;
+  for (MIR_insn_t later = DLIST_NEXT (MIR_insn_t, insn); later != NULL;
+       later = DLIST_NEXT (MIR_insn_t, later))
+    if (move_code_p (later->code) && later->ops[0].mode == MIR_OP_VAR_MEM
+        && later->ops[0].u.var_mem.nloc == nloc)
+      return;
   mem_attr_t *ma = &VARR_ADDR (mem_attr_t, mem_attrs)[nloc];
   if (!(ma->alloca_flag & (MAY_ALLOCA | MUST_ALLOCA))) return;
   int known_p = ma->disp_def_p && ma->def_insn != NULL && ma->def_insn->code == MIR_ALLOCA
@@ -12380,9 +12405,13 @@ static void debug_note_dead_store (gen_ctx_t gen_ctx, MIR_insn_t insn) {
     if (v->loc_kind != MIR_DBLOC_FRAME) continue;
     if (!known_p)
       bitmap_set_bit_p (debug_stale_frame, k);
-    else if (v->loc.frame_offset <= ma->disp
-             && (best < 0 || v->loc.frame_offset > func->dbinfo->vars[best].loc.frame_offset))
-      best = (int) k;
+    else if (v->loc.frame_offset <= ma->disp) {
+      MIR_dbtype_t *type = MIR_dbinfo_get_type (curr_func_item->module, v->type_id);
+      if ((type == NULL || type->byte_size == 0
+           || ma->disp < v->loc.frame_offset + (int64_t) type->byte_size)
+          && (best < 0 || v->loc.frame_offset > func->dbinfo->vars[best].loc.frame_offset))
+        best = (int) k;
+    }
   }
   if (best >= 0) bitmap_set_bit_p (debug_stale_frame, (size_t) best);
 }
@@ -13180,6 +13209,7 @@ void MIR_gen_init (MIR_context_t ctx) {
   debug_var_regs = bitmap_create2 (alloc, 256);
   debug_stale_frame = bitmap_create2 (alloc, 64);
   VARR_CREATE (uint64_t, debug_def_counts, alloc, 256);
+  VARR_CREATE (uint32_t, debug_source_reg_cache, alloc, 256);
 #endif
   insn_to_consider = bitmap_create2 (alloc, 1024);
   func_used_hard_regs = bitmap_create2 (alloc, MAX_HARD_REG + 1);
@@ -13211,6 +13241,7 @@ void MIR_gen_finish (MIR_context_t ctx) {
   bitmap_destroy (debug_var_regs);
   bitmap_destroy (debug_stale_frame);
   VARR_DESTROY (uint64_t, debug_def_counts);
+  VARR_DESTROY (uint32_t, debug_source_reg_cache);
 #endif
   bitmap_destroy (insn_to_consider);
   bitmap_destroy (func_used_hard_regs);

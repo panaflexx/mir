@@ -5611,7 +5611,7 @@ typedef enum {
 static const int CURR_BIN_VERSION = 3;
 
 /* The current insn code for CODE read from a version VERSION binary. */
-static MIR_insn_code_t read_insn_code_compat (int version, uint64_t code) {
+static MIR_insn_code_t read_insn_code_compat (uint64_t version, uint64_t code) {
   if (version < 3 && code > (uint64_t) MIR_LDNEG) code += 2; /* FABS, DABS inserted */
   return (MIR_insn_code_t) code;
 }
@@ -6688,7 +6688,8 @@ static size_t reduce_reader (void *start, size_t len, void *data) {
 #endif
 
 void MIR_read_with_func (MIR_context_t ctx, int (*const reader) (MIR_context_t)) {
-  int version, global_p, nlref_p;
+  int global_p, nlref_p;
+  uint64_t version;
   bin_tag_t tag, type_tag;
   token_attr_t attr;
   MIR_label_t lab, lab2;
@@ -6710,11 +6711,11 @@ void MIR_read_with_func (MIR_context_t ctx, int (*const reader) (MIR_context_t))
     MIR_get_error_func (ctx) (MIR_binary_io_error,
                               "can not alloc data for MIR binary decompression");
 #endif
-  version = (int) read_uint (ctx, "wrong header");
-  if (version > CURR_BIN_VERSION)
+  version = read_uint (ctx, "wrong header");
+  if (version < 1 || version > (uint64_t) CURR_BIN_VERSION)
     MIR_get_error_func (ctx) (MIR_binary_io_error,
-                              "can not read version %d MIR binary: expected %d or less", version,
-                              CURR_BIN_VERSION);
+                              "can not read version %llu MIR binary: expected 1 through %d",
+                              (unsigned long long) version, CURR_BIN_VERSION);
   nstr = read_uint (ctx, "wrong header");
   read_all_strings (ctx, nstr);
   module = NULL;
@@ -7112,8 +7113,14 @@ void MIR_read_with_func (MIR_context_t ctx, int (*const reader) (MIR_context_t))
       pending_src_col = (uint16_t) read_uint (ctx, "wrong srcloc col");
       goto read_after_labels; /* preserve any labels already collected */
     } else if (TAG_U0 <= tag && tag <= TAG_U8) { /* insn code */
-      MIR_insn_code_t insn_code = read_insn_code_compat (version, attr.u);
+      MIR_insn_code_t insn_code;
       MIR_insn_t new_insn;
+      if (attr.u >= (uint64_t) MIR_INSN_BOUND)
+        MIR_get_error_func (ctx) (MIR_binary_io_error, "wrong insn code %llu",
+                                  (unsigned long long) attr.u);
+      insn_code = read_insn_code_compat (version, attr.u);
+      if ((uint64_t) insn_code >= (uint64_t) MIR_INSN_BOUND)
+        MIR_get_error_func (ctx) (MIR_binary_io_error, "wrong insn code %d", insn_code);
 
       /* Atomics (ALOAD..ACAS) are portable machine insns (ClassyC): they sit
          past MIR_LABEL in the enum but must survive the binary round trip. */
