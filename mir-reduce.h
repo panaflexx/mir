@@ -195,9 +195,8 @@ static inline void _reduce_output_ref (struct reduce_data *data, uint32_t offset
 #define _REDUCE_HASH_SEED 24
 
 static inline uint32_t _reduce_dict_find_longest (struct reduce_data *data, uint32_t pos,
-                                                  uint32_t *dict_pos) {
+                                                  uint32_t hash, uint32_t *dict_pos) {
   uint32_t len, best_len, len_bound;
-  uint64_t hash;
   uint32_t off, ref_size, best_ref_size = 0;
   uint32_t curr, next;
   const uint8_t *s1, *s2;
@@ -205,11 +204,6 @@ static inline uint32_t _reduce_dict_find_longest (struct reduce_data *data, uint
   struct _reduce_encode_data *encode_data = &data->u.encode;
 
   if (pos + _REDUCE_START_LEN > data->buf_bound) return 0;
-  /* To have the same compressed output independently of the target
-     and the used compiler, use strict hash even if it decreases
-     compression speed by 10%.  */
-  hash
-    = mir_hash_strict (&data->buf[pos], _REDUCE_START_LEN, _REDUCE_HASH_SEED) % _REDUCE_TABLE_SIZE;
   best_len = 0; /* to remove a warning */
   for (curr = encode_data->table[hash].head; curr != UINT32_MAX; curr = next) {
     next = encode_data->table[curr].next;
@@ -222,6 +216,24 @@ static inline uint32_t _reduce_dict_find_longest (struct reduce_data *data, uint
     assert (_REDUCE_START_LEN >= 4);
     if (*(uint32_t *) &s1[0] != *(uint32_t *) &s2[0]) continue;
     len = 4;
+    /* Compare a word at a time on long runs (zeros, tables, repeated MIR
+       operands) instead of byte-by-byte for every chain entry. */
+    while (len + sizeof (uint64_t) <= len_bound) {
+      uint64_t x;
+      memcpy (&x, s1 + len, sizeof (x));
+      uint64_t y;
+      memcpy (&y, s2 + len, sizeof (y));
+      uint64_t diff = x ^ y;
+      if (diff != 0) {
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__) || defined(__aarch64__))
+        len += (uint32_t) (__builtin_ctzll (diff) >> 3);
+#else
+        while ((diff & 0xff) == 0) { len++; diff >>= 8; }
+#endif
+        break;
+      }
+      len += sizeof (uint64_t);
+    }
 #else
     len = 0;
 #endif
@@ -230,6 +242,8 @@ static inline uint32_t _reduce_dict_find_longest (struct reduce_data *data, uint
 #if !MIR_HASH_UNALIGNED_ACCESS
     if (len < _REDUCE_START_LEN) continue;
 #endif
+    /* Matched all the way to the end of the buffer: no longer match exists. */
+    if (best_el != NULL && best_len == data->buf_bound - pos) break;
     off = data->curr_num - el->num;
     if (best_el == NULL) {
       best_len = len;
@@ -249,14 +263,11 @@ static inline uint32_t _reduce_dict_find_longest (struct reduce_data *data, uint
   return best_len;
 }
 
-static inline void _reduce_dict_add (struct reduce_data *data, uint32_t pos) {
-  uint64_t hash;
+static inline void _reduce_dict_add (struct reduce_data *data, uint32_t pos, uint32_t hash) {
   uint32_t prev, curr, num = data->curr_num++;
   struct _reduce_encode_data *encode_data = &data->u.encode;
 
   if (pos + _REDUCE_START_LEN > data->buf_bound) return;
-  hash
-    = mir_hash_strict (&data->buf[pos], _REDUCE_START_LEN, _REDUCE_HASH_SEED) % _REDUCE_TABLE_SIZE;
   if ((curr = _reduce_get_new_el (data)) == UINT32_MAX) { /* rare case: use last if any */
     for (prev = UINT32_MAX, curr = encode_data->table[hash].head;
          curr != UINT32_MAX && encode_data->table[curr].next != UINT32_MAX;
@@ -310,16 +321,21 @@ static inline void _reduce_encode_buf (struct reduce_data *data) {
   data->curr_num = data->u.encode.curr_symb_len = 0;
   _reduce_reset_next (data);
   for (uint32_t pos = 0; pos < data->buf_bound;) {
-    dict_len = _reduce_dict_find_longest (data, pos, &dict_pos);
+    /* Hash the 4-byte prefix once for both lookup and insert (strict hash
+       keeps the compressed output target/compiler independent). */
+    uint32_t hash = pos + _REDUCE_START_LEN <= data->buf_bound
+      ? mir_hash_strict (&data->buf[pos], _REDUCE_START_LEN, _REDUCE_HASH_SEED) % _REDUCE_TABLE_SIZE
+      : 0;
+    dict_len = _reduce_dict_find_longest (data, pos, hash, &dict_pos);
     base = data->curr_num;
     if (dict_len == 0) {
       _reduce_output_byte (data, pos);
-      _reduce_dict_add (data, pos);
+      _reduce_dict_add (data, pos, hash);
       pos++;
       continue;
     }
     _reduce_output_ref (data, base - dict_pos, dict_len);
-    _reduce_dict_add (data, pos); /* replace */
+    _reduce_dict_add (data, pos, hash); /* replace */
     pos += dict_len;
   }
   _reduce_symb_flush (data, 0);

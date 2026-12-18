@@ -2645,10 +2645,22 @@ MIR_op_mode_t _MIR_insn_code_op_mode (MIR_context_t ctx, MIR_insn_code_t code, s
 
 MIR_op_mode_t MIR_insn_op_mode (MIR_context_t ctx, MIR_insn_t insn, size_t nop, int *out_p) {
   MIR_insn_code_t code = insn->code;
-  size_t nargs, nops = MIR_insn_nops (ctx, insn);
+  size_t nargs, nops;
   unsigned mode;
 
   *out_p = FALSE; /* to remove unitialized warning */
+  /* Hot path: fixed-arity instructions have static operand modes in
+     insn_descs — no switch, dynamic-nops or prototype lookup needed. */
+  if (code != MIR_RET && code != MIR_SWITCH && code != MIR_ADDR && code != MIR_ADDR8
+      && code != MIR_ADDR16 && code != MIR_ADDR32 && code != MIR_PHI && code != MIR_USE
+      && code != MIR_CALL && code != MIR_INLINE && code != MIR_UNSPEC) {
+    if (nop >= insn->nops) return MIR_OP_BOUND;
+    mode = insn_descs[code].op_modes[nop];
+    if ((mode & OUT_FLAG) == 0) return mode;
+    *out_p = TRUE;
+    return mode ^ OUT_FLAG;
+  }
+  nops = MIR_insn_nops (ctx, insn);
   if (nop >= nops) return MIR_OP_BOUND;
   mir_assert (out_p != NULL);
   switch (code) {
@@ -6314,8 +6326,17 @@ void MIR_write_with_func (MIR_context_t ctx, int (*const writer) (MIR_context_t,
 static int file_writer (MIR_context_t ctx, uint8_t byte) { return fputc (byte, io_file); }
 
 void MIR_write_module (MIR_context_t ctx, FILE *f, MIR_module_t module) {
+  /* The byte-at-a-time compression callbacks otherwise pay fputc's FILE
+     lock per byte; a 64 KiB buffer turns .bmir output into large writes. */
+  char *fbuf = (char *) MIR_malloc (ctx->alloc, 65536);
+  int buffered_p = fbuf != NULL && setvbuf (f, fbuf, _IOFBF, 65536) == 0;
   io_file = f;
   MIR_write_module_with_func (ctx, file_writer, module);
+  if (buffered_p) {
+    fflush (f);
+    setvbuf (f, NULL, _IOFBF, BUFSIZ); /* safe if the caller keeps using f */
+  }
+  if (fbuf != NULL) MIR_free (ctx->alloc, fbuf);
 }
 
 void MIR_write (MIR_context_t ctx, FILE *f) { MIR_write_module (ctx, f, NULL); }
@@ -7142,8 +7163,12 @@ void MIR_read_with_func (MIR_context_t ctx, int (*const reader) (MIR_context_t))
 static int file_reader (MIR_context_t ctx) { return fgetc (io_file); }
 
 void MIR_read (MIR_context_t ctx, FILE *f) {
+  char *fbuf = (char *) MIR_malloc (ctx->alloc, 65536);
+  int buffered_p = fbuf != NULL && setvbuf (f, fbuf, _IOFBF, 65536) == 0;
   io_file = f;
   MIR_read_with_func (ctx, file_reader);
+  if (buffered_p) setvbuf (f, NULL, _IOFBF, BUFSIZ);
+  if (fbuf != NULL) MIR_free (ctx->alloc, fbuf);
 }
 
 static void io_init (MIR_context_t ctx) {
